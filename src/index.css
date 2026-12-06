@@ -202,3 +202,73 @@ body,
   border-radius: 0 10px 10px 0;
   color: var(--text-secondary);
 }
+
+/* KaTeX math display */
+.katex-display {
+  margin: 1rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35rem 0;
+}
+
+/* Highlight.js token theme (Dark & Light adaptive) */
+[data-theme="dark"] .hljs-comment,
+[data-theme="dark"] .hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag,
+[data-theme="dark"] .hljs-built_in {
+  color: #c084fc;
+}
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-attr,
+[data-theme="dark"] .hljs-template-tag {
+  color: #34d399;
+}
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-literal,
+[data-theme="dark"] .hljs-type {
+  color: #fbbf24;
+}
+[data-theme="dark"] .hljs-title,
+[data-theme="dark"] .hljs-function,
+[data-theme="dark"] .hljs-section {
+  color: #38bdf8;
+}
+[data-theme="dark"] .hljs-variable,
+[data-theme="dark"] .hljs-property {
+  color: #f472b6;
+}
+
+[data-theme="light"] .hljs-comment,
+[data-theme="light"] .hljs-quote {
+  color: #94a3b8;
+  font-style: italic;
+}
+[data-theme="light"] .hljs-keyword,
+[data-theme="light"] .hljs-selector-tag,
+[data-theme="light"] .hljs-built_in {
+  color: #7c3aed;
+}
+[data-theme="light"] .hljs-string,
+[data-theme="light"] .hljs-attr,
+[data-theme="light"] .hljs-template-tag {
+  color: #059669;
+}
+[data-theme="light"] .hljs-number,
+[data-theme="light"] .hljs-literal,
+[data-theme="light"] .hljs-type {
+  color: #d97706;
+}
+[data-theme="light"] .hljs-title,
+[data-theme="light"] .hljs-function,
+[data-theme="light"] .hljs-section {
+  color: #0284c7;
+}
+[data-theme="light"] .hljs-variable,
+[data-theme="light"] .hljs-property {
+  color: #db2777;
+}
+

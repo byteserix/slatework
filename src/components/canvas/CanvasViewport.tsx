@@ -25,6 +25,7 @@ import {
   CanvasViewportState,
   ElementBinding,
   PortSide,
+  RemotePeer,
   RenderStyle,
   ShapeType,
   ToolType,
@@ -32,6 +33,9 @@ import {
 import {
   boundsIntersect,
   computeConnectorEndpoints,
+  computeCurvedPath,
+  computeOrthogonalPath,
+  computeWaypointConnectorPath,
   getElementBounds,
   getNearestPort,
   getPortPosition,
@@ -45,6 +49,9 @@ export interface CanvasViewportProps {
   readOnly?: boolean;
   compact?: boolean;
   onOpenNote?: (noteId: string) => void;
+  remotePeers?: RemotePeer[];
+  onCursorMove?: (pt: { x: number; y: number }) => void;
+  onStartPresentation?: () => void;
 }
 
 type HandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
@@ -65,6 +72,7 @@ interface InteractionState {
     | 'create-freepath'
     | 'create-connector'
     | 'drag-conn-endpoint'
+    | 'drag-waypoint'
     | 'erase';
   startClient: Point;
   startWorld: Point;
@@ -73,6 +81,7 @@ interface InteractionState {
   resizeDir?: HandleDir;
   targetId?: string;
   connEnd?: 'start' | 'end';
+  waypointIndex?: number;
   startBinding?: ElementBinding | null;
   endBinding?: ElementBinding | null;
   draftPoints?: Point[];
@@ -209,6 +218,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   readOnly = false,
   compact = false,
   onOpenNote,
+  remotePeers,
+  onCursorMove,
+  onStartPresentation,
 }) => {
   const theme = useWorkspaceStore((s) => s.theme);
   const canvases = useWorkspaceStore((s) => s.canvases);
@@ -227,6 +239,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const duplicateSelected = useWorkspaceStore((s) => s.duplicateSelected);
   const copySelected = useWorkspaceStore((s) => s.copySelected);
   const pasteClipboard = useWorkspaceStore((s) => s.pasteClipboard);
+  const bringToFront = useWorkspaceStore((s) => s.bringToFront);
+  const sendToBack = useWorkspaceStore((s) => s.sendToBack);
+  const groupSelected = useWorkspaceStore((s) => s.groupSelected);
+  const ungroupSelected = useWorkspaceStore((s) => s.ungroupSelected);
+  const toggleLockSelected = useWorkspaceStore((s) => s.toggleLockSelected);
+  const applyAutoLayout = useWorkspaceStore((s) => s.applyAutoLayout);
+  const showToast = useWorkspaceStore((s) => s.showToast);
   const undo = useWorkspaceStore((s) => s.undo);
   const redo = useWorkspaceStore((s) => s.redo);
   const setViewport = useWorkspaceStore((s) => s.setViewport);
@@ -244,6 +263,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const [spacePressed, setSpacePressed] = useState(false);
   const [showMinimap, setShowMinimap] = useState(true);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    worldPt: Point;
+    targetId: string | null;
+  } | null>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const lastCursorSentRef = useRef(0);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoveredPort, setHoveredPort] = useState<{ elementId: string; port: PortSide } | null>(null);
   const [marquee, setMarquee] = useState<{ start: Point; end: Point } | null>(null);
@@ -971,6 +998,23 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         return;
       }
 
+      if (
+        inter.mode === 'drag-waypoint' &&
+        inter.targetId &&
+        inter.waypointIndex !== undefined &&
+        inter.initialElements
+      ) {
+        const orig = inter.initialElements[inter.targetId];
+        if (!orig) return;
+        const nextWps = [...(orig.waypoints || [])];
+        nextWps[inter.waypointIndex] = {
+          x: snapValue(worldPt.x, canvas.gridSize, canvas.snapToGrid),
+          y: snapValue(worldPt.y, canvas.gridSize, canvas.snapToGrid),
+        };
+        updateDragOverrides({ [inter.targetId]: { waypoints: nextWps } });
+        return;
+      }
+
       if (inter.mode === 'create-shape') {
         const sx = inter.startWorld.x;
         const sy = inter.startWorld.y;
@@ -1257,7 +1301,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         inter.mode === 'move' ||
         inter.mode === 'resize' ||
         inter.mode === 'rotate' ||
-        inter.mode === 'drag-conn-endpoint'
+        inter.mode === 'drag-conn-endpoint' ||
+        inter.mode === 'drag-waypoint'
       ) {
         const cur = dragOverridesRef.current;
         updateDragOverrides({});
@@ -1295,10 +1340,111 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     updateDragOverrides,
   ]);
 
-  // HTML5 Drag & Drop from ShapeLibraryPanel
+  // Insert image helper from File/Blob
+  const insertImageFile = useCallback(
+    (file: File, worldTarget?: Point) => {
+      if (readOnly || !canvas || !file.type.startsWith('image/')) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!dataUrl) return;
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 420;
+          const aspect = img.naturalWidth > 0 && img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1.5;
+          const w = Math.min(maxW, Math.max(140, img.naturalWidth || 320));
+          const h = Math.round(w / aspect);
+          const cx =
+            worldTarget?.x ?? (containerSize.width / 2 - vp.x) / vp.zoom;
+          const cy =
+            worldTarget?.y ?? (containerSize.height / 2 - vp.y) / vp.zoom;
+          addElement(
+            {
+              id: uid('img'),
+              type: 'image',
+              x: Math.round(cx - w / 2),
+              y: Math.round(cy - h / 2),
+              width: Math.round(w),
+              height: h,
+              text: file.name.replace(/\.[^.]+$/, '') || 'Image',
+              imageDataUrl: dataUrl,
+              imageAspectRatio: aspect,
+              renderStyle: 'crisp',
+              roughness: 0,
+              seed: Math.floor(Math.random() * 90000) + 1,
+              strokeColor: theme === 'dark' ? '#334155' : '#cbd5e1',
+              fillColor: 'transparent',
+              fillStyle: 'none',
+              strokeWidth: 1.5,
+              strokeDash: 'solid',
+              opacity: 1,
+              borderRadius: 10,
+              fontFamily: 'sans',
+              fontSize: 13,
+              textAlign: 'center',
+            },
+            true,
+            true,
+          );
+          setActiveTool('select');
+          showToast('Image added to canvas');
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    },
+    [readOnly, canvas, containerSize, vp, addElement, theme, setActiveTool, showToast],
+  );
+
+  // Clipboard image paste (Ctrl+V)
+  useEffect(() => {
+    if (readOnly) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const active = document.activeElement;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          (active as HTMLElement).isContentEditable)
+      ) {
+        return;
+      }
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgItem = items.find((it) => it.type.startsWith('image/'));
+      if (imgItem) {
+        const file = imgItem.getAsFile();
+        if (file) {
+          e.preventDefault();
+          insertImageFile(file);
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [readOnly, insertImageFile]);
+
+  // Close context menu on outside click or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('pointerdown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
+
+  // HTML5 Drag & Drop from ShapeLibraryPanel or OS Image Files
   const handleDragOver = (e: React.DragEvent) => {
     if (readOnly) return;
-    if (e.dataTransfer.types.includes('application/slatework-shape')) {
+    if (
+      e.dataTransfer.types.includes('application/slatework-shape') ||
+      e.dataTransfer.types.includes('Files')
+    ) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
     }
@@ -1306,6 +1452,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const handleDrop = (e: React.DragEvent) => {
     if (readOnly || !canvas) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      const imgFile = Array.from(e.dataTransfer.files).find((f) =>
+        f.type.startsWith('image/'),
+      );
+      if (imgFile) {
+        e.preventDefault();
+        insertImageFile(imgFile, clientToWorld(e.clientX, e.clientY));
+        return;
+      }
+    }
     const raw = e.dataTransfer.getData('application/slatework-shape');
     if (!raw) return;
     e.preventDefault();
@@ -1526,6 +1682,25 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         ]
       : [];
 
+  const handleContextMenu = (e: React.MouseEvent) => {
+    if (readOnly || compact || !canvas) return;
+    e.preventDefault();
+    const worldPt = clientToWorld(e.clientX, e.clientY);
+    const hit = findTopElementAt(worldPt);
+    if (hit && !selectedIds.includes(hit.id)) {
+      setSelectedIds([hit.id]);
+    }
+    const rect = containerRef.current?.getBoundingClientRect();
+    const lx = rect ? e.clientX - rect.left : e.clientX;
+    const ly = rect ? e.clientY - rect.top : e.clientY;
+    setContextMenu({
+      x: Math.min(lx, Math.max(12, containerSize.width - 210)),
+      y: Math.min(ly, Math.max(12, containerSize.height - 290)),
+      worldPt,
+      targetId: hit ? hit.id : null,
+    });
+  };
+
   return (
     <div
       ref={containerRef}
@@ -1533,7 +1708,27 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       style={{ backgroundColor: bgStyle }}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
+      onContextMenu={handleContextMenu}
+      onPointerMove={(e) => {
+        if (!onCursorMove || readOnly || compact) return;
+        const now = performance.now();
+        if (now - lastCursorSentRef.current > 70) {
+          lastCursorSentRef.current = now;
+          onCursorMove(clientToWorld(e.clientX, e.clientY));
+        }
+      }}
     >
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) insertImageFile(f, contextMenu?.worldPt);
+        }}
+      />
       {/* Main Infinite SVG Viewport */}
       <svg
         className="w-full h-full block"
@@ -1762,7 +1957,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             </g>
           )}
 
-          {/* Connector Endpoint Handles when single connector selected */}
+          {/* Connector Endpoint & Waypoint Handles when single connector selected */}
           {!readOnly &&
             activeTool === 'select' &&
             singleSelected &&
@@ -1770,8 +1965,125 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             !singleSelected.locked &&
             (() => {
               const { start, end } = computeConnectorEndpoints(singleSelected, displayElements);
+              const existingWps = singleSelected.waypoints || [];
+              const routing = singleSelected.routing || 'orthogonal';
+              let segPoints: Point[] = [start, ...existingWps, end];
+              if (existingWps.length === 0) {
+                if (routing === 'orthogonal') {
+                  segPoints = computeOrthogonalPath(
+                    start,
+                    end,
+                    singleSelected.startBinding?.port,
+                    singleSelected.endBinding?.port,
+                  ).points;
+                } else if (routing === 'curved') {
+                  const c = computeCurvedPath(
+                    start,
+                    end,
+                    singleSelected.startBinding?.port,
+                    singleSelected.endBinding?.port,
+                  );
+                  segPoints = [start, c.midpoint, end];
+                }
+              }
+
+              const addGhostHandles: Array<{ pt: Point; insertAt: number }> = [];
+              if (existingWps.length > 0) {
+                for (let i = 0; i < segPoints.length - 1; i++) {
+                  const a = segPoints[i];
+                  const b = segPoints[i + 1];
+                  if (Math.hypot(b.x - a.x, b.y - a.y) > 40) {
+                    addGhostHandles.push({
+                      pt: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+                      insertAt: i,
+                    });
+                  }
+                }
+              } else {
+                const mid =
+                  routing === 'curved' && segPoints.length === 3
+                    ? segPoints[1]
+                    : { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+                if (Math.hypot(end.x - start.x, end.y - start.y) > 40) {
+                  addGhostHandles.push({ pt: mid, insertAt: 0 });
+                }
+              }
+
               return (
                 <>
+                  {/* Add-waypoint ghost handles */}
+                  {addGhostHandles.map((gh, idx) => (
+                    <g
+                      key={`wp-add-${idx}`}
+                      transform={`translate(${gh.pt.x}, ${gh.pt.y})`}
+                      style={{ cursor: 'crosshair' }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const nextWps = [...existingWps];
+                        nextWps.splice(gh.insertAt, 0, gh.pt);
+                        const patched = { ...singleSelected, waypoints: nextWps };
+                        updateElements([{ id: singleSelected.id, patch: { waypoints: nextWps } }], true);
+                        interactionRef.current = {
+                          mode: 'drag-waypoint',
+                          targetId: singleSelected.id,
+                          waypointIndex: gh.insertAt,
+                          startClient: { x: e.clientX, y: e.clientY },
+                          startWorld: clientToWorld(e.clientX, e.clientY),
+                          startViewport: { ...vp },
+                          initialElements: { [singleSelected.id]: patched },
+                        };
+                      }}
+                    >
+                      <circle
+                        r={5 / vp.zoom}
+                        fill="var(--bg-surface)"
+                        stroke="#6366f1"
+                        strokeWidth={1.4 / vp.zoom}
+                        opacity={0.85}
+                      />
+                      <path
+                        d={`M ${-2.5 / vp.zoom} 0 H ${2.5 / vp.zoom} M 0 ${-2.5 / vp.zoom} V ${2.5 / vp.zoom}`}
+                        stroke="#6366f1"
+                        strokeWidth={1.3 / vp.zoom}
+                      />
+                    </g>
+                  ))}
+
+                  {/* Existing draggable waypoints (double-click removes) */}
+                  {existingWps.map((wp, wpIdx) => (
+                    <circle
+                      key={`wp-${wpIdx}`}
+                      cx={wp.x}
+                      cy={wp.y}
+                      r={5.5 / vp.zoom}
+                      fill="#6366f1"
+                      stroke="#ffffff"
+                      strokeWidth={1.8 / vp.zoom}
+                      style={{ cursor: 'grab' }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        const nextWps = existingWps.filter((_, idx) => idx !== wpIdx);
+                        updateElements(
+                          [{ id: singleSelected.id, patch: { waypoints: nextWps.length > 0 ? nextWps : undefined } }],
+                          true,
+                        );
+                      }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        interactionRef.current = {
+                          mode: 'drag-waypoint',
+                          targetId: singleSelected.id,
+                          waypointIndex: wpIdx,
+                          startClient: { x: e.clientX, y: e.clientY },
+                          startWorld: clientToWorld(e.clientX, e.clientY),
+                          startViewport: { ...vp },
+                          initialElements: { [singleSelected.id]: { ...singleSelected } },
+                        };
+                      }}
+                    />
+                  ))}
+
+                  {/* Start / End Endpoint Handles */}
                   {(['start', 'end'] as const).map((endKey) => {
                     const pt = endKey === 'start' ? start : end;
                     return (
@@ -1860,8 +2172,232 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               style={{ pointerEvents: 'none' }}
             />
           )}
+
+          {/* Live Remote Collaborator Cursors */}
+          {!compact &&
+            remotePeers?.map((peer) => {
+              if (!peer.cursor || (peer.canvasId && peer.canvasId !== canvas.id)) return null;
+              return (
+                <g
+                  key={`peer-${peer.id}`}
+                  transform={`translate(${peer.cursor.x}, ${peer.cursor.y}) scale(${1 / vp.zoom})`}
+                  style={{ pointerEvents: 'none' }}
+                >
+                  <path
+                    d="M 0 0 L 4 14 L 7.5 8.5 L 13.5 7 Z"
+                    fill={peer.color}
+                    stroke="#ffffff"
+                    strokeWidth={1.2}
+                  />
+                  <rect
+                    x={10}
+                    y={10}
+                    width={Math.max(44, peer.name.length * 7 + 12)}
+                    height={20}
+                    rx={6}
+                    fill={peer.color}
+                  />
+                  <text
+                    x={16}
+                    y={23}
+                    fill="#ffffff"
+                    fontSize={11}
+                    fontWeight={600}
+                    fontFamily="Inter, sans-serif"
+                  >
+                    {peer.name}
+                  </text>
+                </g>
+              );
+            })}
         </g>
       </svg>
+
+      {/* Right-Click Context Menu */}
+      {!readOnly && !compact && contextMenu && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="absolute z-40 w-48 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/95 backdrop-blur-md shadow-[var(--shadow-lg)] py-1.5 text-xs"
+        >
+          {contextMenu.targetId ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  copySelected();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  duplicateSelected();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Duplicate
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  bringToFront(selectedIds);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Bring to Front
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  sendToBack(selectedIds);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Send to Back
+              </button>
+              {selectedIds.length >= 2 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      groupSelected();
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Group
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      applyAutoLayout('LR', true);
+                      setContextMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Auto-Layout Selected
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  ungroupSelected();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+              >
+                Ungroup
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  toggleLockSelected();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+              >
+                Toggle Lock
+              </button>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  deleteElements(selectedIds);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--danger)]/10 text-[var(--danger)] cursor-pointer"
+              >
+                Delete
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  pasteClipboard();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Paste
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  imageInputRef.current?.click();
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Insert Image...
+              </button>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  applyAutoLayout('TB');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Auto-Layout (Top-Down)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  applyAutoLayout('LR');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Auto-Layout (Left-Right)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  applyAutoLayout('GRID');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                Auto-Layout (Grid)
+              </button>
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  fitToContent(false);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+              >
+                Fit to Screen
+              </button>
+              {onStartPresentation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onStartPresentation();
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-[var(--bg-hover)] text-[var(--accent)] font-medium cursor-pointer"
+                >
+                  Start Presentation
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Inline Text Editor Overlay */}
       {!readOnly && editingId && editingScreenRect && (
@@ -1900,7 +2436,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
       {/* Top Floating Canvas Toolbar */}
       {!readOnly && !compact && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex flex-wrap justify-center items-center gap-0.5 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-lg)] max-w-[calc(100%-24px)]">
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 w-max max-w-[calc(100%-24px)] flex flex-wrap justify-center items-center gap-0.5 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-lg)]">
           {TOOL_ITEMS.map((tool) => {
             const Icon = tool.icon;
             const active = activeTool === tool.id;

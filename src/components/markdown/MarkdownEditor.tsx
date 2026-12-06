@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import katex from 'katex';
+import hljs from 'highlight.js';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -21,14 +23,19 @@ import {
   Lightbulb,
   Link2,
   PenTool,
+  Plus,
   Sparkles,
   Square,
   Table,
+  Tag,
   Eye,
   Clock,
+  Wand2,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { CanvasDocument, NoteDocument } from '../../types';
+import { NOTE_TEMPLATES } from '../../data/canvasTemplates';
+import { parseMermaidToCanvasElements } from '../../utils/mermaid';
 import {
   extractEmbeds,
   extractTags,
@@ -36,6 +43,44 @@ import {
   getBacklinksForNote,
 } from '../../utils/links';
 import { CanvasViewport } from '../canvas/CanvasViewport';
+
+interface FrontmatterEntry {
+  key: string;
+  value: string;
+}
+
+function parseYamlFrontmatter(content: string): {
+  entries: FrontmatterEntry[];
+  body: string;
+  hasFrontmatter: boolean;
+} {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(content);
+  if (!match) {
+    return { entries: [], body: content, hasFrontmatter: false };
+  }
+  const entries: FrontmatterEntry[] = [];
+  for (const rawLine of match[1].split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    entries.push({
+      key: line.slice(0, colonIdx).trim(),
+      value: line.slice(colonIdx + 1).trim(),
+    });
+  }
+  return {
+    entries,
+    body: content.slice(match[0].length),
+    hasFrontmatter: true,
+  };
+}
+
+function serializeYamlFrontmatter(entries: FrontmatterEntry[], body: string): string {
+  if (entries.length === 0) return body;
+  const yaml = entries.map((e) => `${e.key}: ${e.value}`).join('\n');
+  return `---\n${yaml}\n---\n${body.replace(/^\r?\n/, '')}`;
+}
 
 export interface MarkdownEditorProps {
   noteId: string;
@@ -128,6 +173,10 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     canvases,
     updateNoteContent,
     renameNote,
+    createCanvas,
+    replaceCanvasElements,
+    setActiveCanvas,
+    showToast,
     openOrCreateNoteByTitle,
     setActiveTagFilter,
   } = useWorkspaceStore();
@@ -143,6 +192,10 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const [autocomplete, setAutocomplete] = useState<AutocompleteState | null>(null);
   const [acIndex, setAcIndex] = useState(0);
   const [copiedCodeIdx, setCopiedCodeIdx] = useState<number | null>(null);
+  const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
+  const [addingProp, setAddingProp] = useState(false);
+  const [newPropKey, setNewPropKey] = useState('');
+  const [newPropVal, setNewPropVal] = useState('');
 
   const containerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -509,9 +562,9 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   const renderInline = (text: string, keyPrefix: string): React.ReactNode[] => {
     const nodes: React.ReactNode[] = [];
-    // Tokenize inline code, embeds, wikilinks, bold, italic, strikethrough, and #tags safely
+    // Tokenize inline code, inline LaTeX ($...$), embeds, wikilinks, bold, italic, strikethrough, and #tags
     const tokenRegex =
-      /(`[^`]+`)|(!\[\[[^[\]]+?\]\])|(\[\[[^[\]]+?\]\])|(\*\*[^*]+?\*\*)|(__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\n]+?\*)|((?:^|\s)#[\p{L}\p{N}_-]+(?=\s|$|[.,;:!?)\]]))/gu;
+      /(`[^`]+`)|(\$[^$\n]+\$)|(!\[\[[^[\]]+?\]\])|(\[\[[^[\]]+?\]\])|(\*\*[^*]+?\*\*)|(__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\n]+?\*)|((?:^|\s)#[\p{L}\p{N}_-]+(?=\s|$|[.,;:!?)\]]))/gu;
 
     let lastIndex = 0;
     let match: RegExpExecArray | null;
@@ -528,6 +581,17 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         // Inline code
         nodes.push(<code key={key}>{token.slice(1, -1)}</code>);
       } else if (match[2]) {
+        // Inline LaTeX math
+        const expr = token.slice(1, -1).trim();
+        const html = katex.renderToString(expr, { displayMode: false, throwOnError: false });
+        nodes.push(
+          <span
+            key={key}
+            className="inline-block align-middle mx-0.5"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />,
+        );
+      } else if (match[3]) {
         // Inline embed ![[...]]
         const inner = token.slice(3, -2);
         const name = inner.split('|')[0].split('#')[0].trim();
@@ -567,7 +631,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             </span>,
           );
         }
-      } else if (match[3]) {
+      } else if (match[4]) {
         // [[WikiLink]] or [[Title|Alias]]
         const inner = token.slice(2, -2);
         const [targetPart, aliasPart] = inner.split('|');
@@ -589,11 +653,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             <span>{label}</span>
           </button>,
         );
-      } else if (match[4] || match[5]) {
+      } else if (match[5] || match[6]) {
         // Bold
         const inner = token.slice(2, -2);
         nodes.push(<strong key={key}>{renderInline(inner, `${key}-b`)}</strong>);
-      } else if (match[6]) {
+      } else if (match[7]) {
         // Strikethrough
         const inner = token.slice(2, -2);
         nodes.push(
@@ -601,11 +665,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             {renderInline(inner, `${key}-s`)}
           </del>,
         );
-      } else if (match[7]) {
+      } else if (match[8]) {
         // Italic
         const inner = token.slice(1, -1);
         nodes.push(<em key={key}>{renderInline(inner, `${key}-i`)}</em>);
-      } else if (match[8]) {
+      } else if (match[9]) {
         // #tag (preserve leading whitespace if captured)
         const hashPos = token.indexOf('#');
         const leadingSpace = token.slice(0, hashPos);
@@ -633,7 +697,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   };
 
   const renderMarkdownBlocks = (content: string): React.ReactNode[] => {
-    const lines = content.split(/\r?\n/);
+    const { body } = parseYamlFrontmatter(content);
+    const lines = body.split(/\r?\n/);
     const elements: React.ReactNode[] = [];
     let i = 0;
 
@@ -643,6 +708,35 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       // Empty line
       if (!line.trim()) {
         i += 1;
+        continue;
+      }
+
+      // Display Math Block ($$ ... $$)
+      if (line.trim().startsWith('$$')) {
+        const blockIdx = i;
+        const singleLine = /^\s*\$\$(.+?)\$\$\s*$/.exec(line);
+        let expr = '';
+        if (singleLine) {
+          expr = singleLine[1].trim();
+          i += 1;
+        } else {
+          const mathLines: string[] = [];
+          i += 1;
+          while (i < lines.length && !lines[i].trim().startsWith('$$')) {
+            mathLines.push(lines[i]);
+            i += 1;
+          }
+          if (i < lines.length) i += 1;
+          expr = mathLines.join('\n').trim();
+        }
+        const html = katex.renderToString(expr, { displayMode: true, throwOnError: false });
+        elements.push(
+          <div
+            key={`math-${blockIdx}`}
+            className="my-3 px-4 py-2 rounded-xl bg-[var(--bg-elevated)]/60 border border-[var(--border-subtle)] overflow-x-auto"
+            dangerouslySetInnerHTML={{ __html: html }}
+          />,
+        );
         continue;
       }
 
@@ -747,34 +841,76 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         }
         if (i < lines.length) i += 1;
         const codeStr = codeLines.join('\n');
+        const isMermaid = lang.toLowerCase() === 'mermaid';
+        let highlightedHtml: string | null = null;
+        if (!isMermaid && lang !== 'text') {
+          try {
+            highlightedHtml = hljs.getLanguage(lang)
+              ? hljs.highlight(codeStr, { language: lang }).value
+              : hljs.highlightAuto(codeStr).value;
+          } catch {
+            highlightedHtml = null;
+          }
+        }
+
         elements.push(
           <div key={`code-${blockIdx}`} className="my-3 relative group">
-            <div className="flex items-center justify-between px-3 py-1 bg-[var(--bg-elevated)] border border-b-0 border-[var(--border)] rounded-t-[10px] text-[10px] font-mono-code uppercase tracking-wider text-[var(--text-muted)]">
+            <div className="flex items-center justify-between px-3 py-1.5 bg-[var(--bg-elevated)] border border-b-0 border-[var(--border)] rounded-t-[10px] text-[10px] font-mono-code uppercase tracking-wider text-[var(--text-muted)]">
               <span>{lang}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(codeStr);
-                  setCopiedCodeIdx(blockIdx);
-                  setTimeout(() => setCopiedCodeIdx(null), 1500);
-                }}
-                className="inline-flex items-center gap-1 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                {copiedCodeIdx === blockIdx ? (
-                  <>
-                    <Check className="w-3 h-3 text-[var(--teal)]" />
-                    <span>Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3" />
-                    <span>Copy</span>
-                  </>
+              <div className="flex items-center gap-2.5">
+                {isMermaid && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const els = parseMermaidToCanvasElements(codeStr, 'crisp');
+                      if (els.length === 0) {
+                        showToast('Could not parse Mermaid diagram');
+                        return;
+                      }
+                      const c = createCanvas(`${note?.title || 'Diagram'} Flow`, note?.folderId ?? null, 'crisp');
+                      replaceCanvasElements(c.id, els, false);
+                      setActiveCanvas(c.id);
+                      onOpenCanvas(c.id);
+                      showToast('Converted Mermaid block to Canvas');
+                    }}
+                    className="inline-flex items-center gap-1 text-[10px] normal-case font-sans font-medium px-2 py-0.5 rounded bg-[var(--teal-soft)] text-[var(--teal)] hover:bg-[var(--teal)] hover:text-white transition-colors cursor-pointer"
+                  >
+                    <Wand2 className="w-3 h-3" />
+                    <span>Convert to Canvas</span>
+                  </button>
                 )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(codeStr);
+                    setCopiedCodeIdx(blockIdx);
+                    setTimeout(() => setCopiedCodeIdx(null), 1500);
+                  }}
+                  className="inline-flex items-center gap-1 text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {copiedCodeIdx === blockIdx ? (
+                    <>
+                      <Check className="w-3 h-3 text-[var(--teal)]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
             <pre className="!mt-0 !rounded-t-none">
-              <code>{codeStr}</code>
+              {highlightedHtml ? (
+                <code
+                  className={`hljs language-${lang}`}
+                  dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+                />
+              ) : (
+                <code>{codeStr}</code>
+              )}
             </pre>
           </div>,
         );
@@ -1091,6 +1227,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   const showEditorPane = viewMode === 'edit' || viewMode === 'split';
   const showPreviewPane = viewMode === 'preview' || viewMode === 'split';
+  const frontmatter = parseYamlFrontmatter(note.content);
+
+  const handleUpdateFrontmatter = (nextEntries: FrontmatterEntry[]) => {
+    updateNoteContent(note.id, serializeYamlFrontmatter(nextEntries, frontmatter.body));
+  };
 
   return (
     <div
@@ -1162,6 +1303,77 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         </div>
       </div>
 
+      {/* YAML Frontmatter Properties Bar */}
+      {(frontmatter.entries.length > 0 || addingProp) && (
+        <div className="px-5 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] mr-1">
+            <Tag className="w-3 h-3" />
+            Properties
+          </span>
+          {frontmatter.entries.map((entry, idx) => (
+            <div
+              key={`${entry.key}-${idx}`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)]"
+            >
+              <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                {entry.key}:
+              </span>
+              <input
+                type="text"
+                value={entry.value}
+                onChange={(e) => {
+                  const next = [...frontmatter.entries];
+                  next[idx] = { ...entry, value: e.target.value };
+                  handleUpdateFrontmatter(next);
+                }}
+                className="w-20 bg-transparent text-[11px] text-[var(--text-primary)] outline-none focus:text-[var(--accent-hover)]"
+              />
+            </div>
+          ))}
+          {addingProp ? (
+            <div className="inline-flex items-center gap-1">
+              <input
+                autoFocus
+                type="text"
+                value={newPropKey}
+                onChange={(e) => setNewPropKey(e.target.value)}
+                placeholder="key"
+                className="w-16 px-1.5 py-0.5 rounded bg-[var(--bg-app)] border border-[var(--border)] text-[11px] outline-none"
+              />
+              <input
+                type="text"
+                value={newPropVal}
+                onChange={(e) => setNewPropVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && newPropKey.trim()) {
+                    handleUpdateFrontmatter([
+                      ...frontmatter.entries,
+                      { key: newPropKey.trim(), value: newPropVal.trim() || 'Value' },
+                    ]);
+                    setNewPropKey('');
+                    setNewPropVal('');
+                    setAddingProp(false);
+                  } else if (e.key === 'Escape') {
+                    setAddingProp(false);
+                  }
+                }}
+                placeholder="value"
+                className="w-20 px-1.5 py-0.5 rounded bg-[var(--bg-app)] border border-[var(--border)] text-[11px] outline-none"
+              />
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setAddingProp(true)}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Property</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Formatting Toolbar */}
       {showEditorPane && (
         <div className="px-4 py-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 flex flex-wrap items-center gap-1">
@@ -1211,6 +1423,38 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             <LayoutDashboard className="w-3.5 h-3.5" />
             <span>![[Canvas]]</span>
           </button>
+
+          <div className="relative ml-auto">
+            <button
+              type="button"
+              onClick={() => setTemplateMenuOpen((v) => !v)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Template</span>
+            </button>
+            {templateMenuOpen && (
+              <div
+                onMouseLeave={() => setTemplateMenuOpen(false)}
+                className="absolute right-0 top-full mt-1 w-48 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)] p-1 z-30"
+              >
+                {NOTE_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      updateNoteContent(note.id, tpl.buildContent(note.title));
+                      setTemplateMenuOpen(false);
+                      showToast(`Applied "${tpl.title}" template`);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                  >
+                    {tpl.title}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

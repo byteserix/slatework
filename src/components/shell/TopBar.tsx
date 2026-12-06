@@ -1,22 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Calendar,
+  Code2,
   Columns2,
   FileCode2,
   FileJson,
   FileText,
+  History,
   Image,
+  LayoutGrid,
   Moon,
   MoreHorizontal,
   Network,
   PanelLeft,
   PanelRight,
   PenTool,
+  Presentation,
   Redo2,
   RotateCcw,
   Search,
+  Sparkles,
   Sun,
   Undo2,
   Upload,
+  Users,
+  Wand2,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { WorkspaceView } from '../../types';
@@ -25,9 +33,18 @@ import {
   exportCanvasToPng,
   exportCanvasToSvg,
 } from '../../utils/geometry';
+import { exportCanvasToMermaid } from '../../utils/mermaid';
 
 interface TopBarProps {
   onOpenCommandPalette: () => void;
+  onOpenAiAssistant: () => void;
+  onOpenCollab: () => void;
+  onOpenTemplates: () => void;
+  onOpenGlobalSearch: () => void;
+  onOpenSnapshots: () => void;
+  onStartPresentation: () => void;
+  isLiveCollab?: boolean;
+  isDiskSynced?: boolean;
 }
 
 const VIEW_TABS: Array<{
@@ -62,7 +79,17 @@ function triggerDownload(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
+export const TopBar: React.FC<TopBarProps> = ({
+  onOpenCommandPalette,
+  onOpenAiAssistant,
+  onOpenCollab,
+  onOpenTemplates,
+  onOpenGlobalSearch,
+  onOpenSnapshots,
+  onStartPresentation,
+  isLiveCollab = false,
+  isDiskSynced = false,
+}) => {
   const theme = useWorkspaceStore((s) => s.theme);
   const activeView = useWorkspaceStore((s) => s.activeView);
   const activeCanvasId = useWorkspaceStore((s) => s.activeCanvasId);
@@ -79,6 +106,8 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
   const toggleRightSidebar = useWorkspaceStore((s) => s.toggleRightSidebar);
   const undo = useWorkspaceStore((s) => s.undo);
   const redo = useWorkspaceStore((s) => s.redo);
+  const applyAutoLayout = useWorkspaceStore((s) => s.applyAutoLayout);
+  const openOrCreateDailyNote = useWorkspaceStore((s) => s.openOrCreateDailyNote);
   const exportVaultJson = useWorkspaceStore((s) => s.exportVaultJson);
   const importVaultJson = useWorkspaceStore((s) => s.importVaultJson);
   const resetStarterVault = useWorkspaceStore((s) => s.resetStarterVault);
@@ -140,6 +169,14 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
     triggerDownload(blob, `${sanitizeFilename(activeCanvas.title)}.xml`);
     setMenuOpen(false);
     showToast('Diagram XML downloaded');
+  };
+
+  const handleExportMermaid = () => {
+    if (!activeCanvas) return;
+    const mmd = exportCanvasToMermaid(activeCanvas);
+    navigator.clipboard?.writeText(mmd);
+    setMenuOpen(false);
+    showToast('Mermaid code copied to clipboard');
   };
 
   const handleExportMarkdown = () => {
@@ -233,7 +270,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
         <span className="hidden lg:inline text-[var(--border)]">/</span>
 
         <span
-          className="hidden lg:inline text-xs font-medium truncate max-w-[240px]"
+          className="hidden lg:inline text-xs font-medium truncate max-w-[220px]"
           style={{ color: 'var(--text-secondary)' }}
           title={docTitleText}
         >
@@ -271,10 +308,10 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
         })}
       </nav>
 
-      {/* Right: Quiet ghost controls + single unified menu */}
-      <div className="flex items-center gap-1.5">
+      {/* Right: Quiet controls + AI + Collab + unified ... menu */}
+      <div className="flex items-center gap-1">
         {(activeView === 'canvas' || activeView === 'split') && (
-          <div className="hidden sm:flex items-center gap-0.5 mr-1">
+          <div className="hidden sm:flex items-center gap-0.5 mr-0.5">
             <button
               type="button"
               onClick={undo}
@@ -303,11 +340,9 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
         <button
           type="button"
           onClick={onOpenCommandPalette}
-          title="Search & Commands (Ctrl+K)"
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-          style={{
-            color: 'var(--text-secondary)',
-          }}
+          title="Command Palette (Ctrl+K)"
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          style={{ color: 'var(--text-secondary)' }}
         >
           <Search className="w-3.5 h-3.5" />
           <span className="hidden xl:inline">Search</span>
@@ -324,18 +359,41 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
 
         <button
           type="button"
+          onClick={onOpenAiAssistant}
+          title="AI Assistant"
+          aria-label="AI Assistant"
+          className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          style={{ color: 'var(--accent-hover)' }}
+        >
+          <Sparkles className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCollab}
+          title="Collaborate, Share & Local Sync"
+          aria-label="Collaborate and Sync"
+          className="relative p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          style={{ color: isLiveCollab || isDiskSynced ? 'var(--teal)' : 'var(--text-secondary)' }}
+        >
+          <Users className="w-4 h-4" />
+          {(isLiveCollab || isDiskSynced) && (
+            <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--teal)]" />
+          )}
+        </button>
+
+        <button
+          type="button"
           onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
           title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
           aria-label="Toggle theme"
           className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-          style={{
-            color: 'var(--text-secondary)',
-          }}
+          style={{ color: 'var(--text-secondary)' }}
         >
           {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
 
-        {/* Unified Export / Import / Reset Menu */}
+        {/* Unified Workspace / Export / Tools Menu */}
         <input
           ref={fileInputRef}
           type="file"
@@ -349,7 +407,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
-            title="Export & Workspace Actions"
+            title="Tools & Export"
             aria-label="Workspace menu"
             className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
             style={{
@@ -362,7 +420,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
 
           {menuOpen && (
             <div
-              className="absolute right-0 mt-2 w-56 rounded-xl border py-1.5 z-50"
+              className="absolute right-0 mt-2 w-60 rounded-xl border py-1.5 z-50"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border)',
@@ -373,13 +431,90 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
                 className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider"
                 style={{ color: 'var(--text-muted)' }}
               >
-                Export Canvas
+                Studio Tools
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenTemplates();
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Templates &amp; Mermaid</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openOrCreateDailyNote();
+                  setActiveView('markdown');
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <Calendar className="w-3.5 h-3.5 text-teal-400" />
+                <span>Open Daily Note</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenGlobalSearch();
+                }}
+                className="w-full flex items-center justify-between px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Search className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Global Search</span>
+                </span>
+                <span className="text-[10px] font-mono-code text-[var(--text-muted)]">Ctrl+Shift+F</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onStartPresentation();
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <Presentation className="w-3.5 h-3.5 text-amber-400" />
+                <span>Presentation Mode</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenSnapshots();
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5 text-purple-400" />
+                <span>Version Snapshots</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  applyAutoLayout('LR');
+                }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
+              >
+                <Wand2 className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Auto-Layout Canvas</span>
+              </button>
+
+              <div className="my-1.5 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              <div
+                className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                Export
               </div>
               <button
                 type="button"
                 onClick={handleExportSvg}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
                 <span>Download SVG (.svg)</span>
@@ -387,8 +522,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
               <button
                 type="button"
                 onClick={handleExportPng}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <Image className="w-3.5 h-3.5 text-teal-400" />
                 <span>Download PNG (.png)</span>
@@ -396,28 +530,23 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
               <button
                 type="button"
                 onClick={handleExportXml}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <Network className="w-3.5 h-3.5 text-amber-400" />
                 <span>Diagram XML (.xml)</span>
               </button>
-
-              <div
-                className="my-1.5 border-t"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              />
-              <div
-                className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider"
-                style={{ color: 'var(--text-muted)' }}
+              <button
+                type="button"
+                onClick={handleExportMermaid}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
-                Notes &amp; Workspace
-              </div>
+                <Code2 className="w-3.5 h-3.5 text-sky-400" />
+                <span>Copy Mermaid Code</span>
+              </button>
               <button
                 type="button"
                 onClick={handleExportMarkdown}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <FileText className="w-3.5 h-3.5 text-sky-400" />
                 <span>Download Markdown (.md)</span>
@@ -425,8 +554,7 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
               <button
                 type="button"
                 onClick={handleExportJson}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <FileJson className="w-3.5 h-3.5 text-emerald-400" />
                 <span>Export Workspace (.json)</span>
@@ -434,25 +562,20 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenCommandPalette }) => {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-primary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer"
               >
                 <Upload className="w-3.5 h-3.5 text-indigo-400" />
                 <span>Import Workspace (.json)</span>
               </button>
 
-              <div
-                className="my-1.5 border-t"
-                style={{ borderColor: 'var(--border-subtle)' }}
-              />
+              <div className="my-1.5 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
               <button
                 type="button"
                 onClick={() => {
                   resetStarterVault();
                   setMenuOpen(false);
                 }}
-                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
-                style={{ color: 'var(--text-secondary)' }}
+                className="w-full flex items-center gap-2.5 px-3 py-1.5 text-xs text-left hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset Sample Workspace</span>

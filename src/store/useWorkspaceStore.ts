@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import {
+  AiSettings,
   CanvasDocument,
   CanvasElement,
   CanvasViewportState,
@@ -8,6 +9,7 @@ import {
   RenderStyle,
   ToolType,
   VaultFolder,
+  WorkspaceSnapshot,
   WorkspaceView,
 } from '../types';
 import {
@@ -15,6 +17,8 @@ import {
   STARTER_FOLDERS,
   STARTER_NOTES,
 } from '../data/starterVault';
+import { CANVAS_TEMPLATES, NOTE_TEMPLATES } from '../data/canvasTemplates';
+import { computeAutoLayout, LayoutDirection } from '../utils/autoLayout';
 import { extractTags } from '../utils/links';
 
 export interface HistoryStack {
@@ -40,6 +44,8 @@ export interface WorkspaceState {
   activeTagFilter: string | null;
   searchQuery: string;
   toast: string | null;
+  snapshots: WorkspaceSnapshot[];
+  aiSettings: AiSettings;
 
   // View & UI actions
   setTheme: (theme: 'dark' | 'light') => void;
@@ -114,6 +120,25 @@ export interface WorkspaceState {
   exportVaultJson: () => string;
   importVaultJson: (jsonStr: string) => boolean;
   resetStarterVault: () => void;
+
+  // Power Suite actions
+  saveSnapshot: (targetType: 'canvas' | 'note', targetId: string, label?: string) => void;
+  restoreSnapshot: (snapshotId: string) => void;
+  deleteSnapshot: (snapshotId: string) => void;
+  updateAiSettings: (patch: Partial<AiSettings>) => void;
+  replaceCanvasElements: (
+    canvasId: string,
+    elements: CanvasElement[],
+    recordHistory?: boolean,
+  ) => void;
+  applyAutoLayout: (direction: LayoutDirection, onlySelected?: boolean) => void;
+  openOrCreateDailyNote: (date?: Date) => NoteDocument;
+  createCanvasFromTemplate: (templateId: string) => CanvasDocument | null;
+  importWorkspaceState: (data: {
+    folders: VaultFolder[];
+    notes: NoteDocument[];
+    canvases: CanvasDocument[];
+  }) => void;
 }
 
 const cloneElements = (els: CanvasElement[]): CanvasElement[] =>
@@ -155,6 +180,12 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       activeTagFilter: null,
       searchQuery: '',
       toast: null,
+      snapshots: [],
+      aiSettings: {
+        provider: 'local',
+        apiKey: '',
+        model: 'gemini-2.5-flash',
+      },
 
       setTheme: (theme) => set({ theme }),
       setActiveView: (activeView) => set({ activeView }),
@@ -830,6 +861,213 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           searchQuery: '',
           toast: 'Sample workspace restored',
         }),
+
+      saveSnapshot: (targetType, targetId, label) =>
+        set((state) => {
+          const createdAt = Date.now();
+          if (targetType === 'canvas') {
+            const canvas = state.canvases.find((c) => c.id === targetId);
+            if (!canvas) return state;
+            const snap: WorkspaceSnapshot = {
+              id: uid('snap'),
+              targetType,
+              targetId,
+              label: label?.trim() || `${canvas.title} (${new Date(createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })})`,
+              createdAt,
+              data: cloneElements(canvas.elements),
+            };
+            return {
+              snapshots: [snap, ...state.snapshots].slice(0, 40),
+              toast: `Snapshot saved: ${snap.label}`,
+            };
+          }
+          const note = state.notes.find((n) => n.id === targetId);
+          if (!note) return state;
+          const snap: WorkspaceSnapshot = {
+            id: uid('snap'),
+            targetType,
+            targetId,
+            label: label?.trim() || `${note.title} (${new Date(createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })})`,
+            createdAt,
+            data: note.content,
+          };
+          return {
+            snapshots: [snap, ...state.snapshots].slice(0, 40),
+            toast: `Snapshot saved: ${snap.label}`,
+          };
+        }),
+
+      restoreSnapshot: (snapshotId) =>
+        set((state) => {
+          const snap = state.snapshots.find((s) => s.id === snapshotId);
+          if (!snap) return state;
+          if (snap.targetType === 'canvas' && Array.isArray(snap.data)) {
+            const idx = state.canvases.findIndex((c) => c.id === snap.targetId);
+            if (idx === -1) return state;
+            const cur = state.canvases[idx];
+            const nextHistory = pushHistory(state.history, cur.id, cur.elements);
+            const canvases = [...state.canvases];
+            canvases[idx] = {
+              ...cur,
+              elements: cloneElements(snap.data),
+              updatedAt: Date.now(),
+            };
+            return {
+              canvases,
+              history: nextHistory,
+              activeCanvasId: cur.id,
+              selectedIds: [],
+              toast: `Restored "${snap.label}"`,
+            };
+          }
+          if (snap.targetType === 'note' && typeof snap.data === 'string') {
+            const exists = state.notes.some((n) => n.id === snap.targetId);
+            if (!exists) return state;
+            const restoredContent = snap.data;
+            return {
+              notes: state.notes.map((n) =>
+                n.id === snap.targetId
+                  ? {
+                      ...n,
+                      content: restoredContent,
+                      tags: extractTags(restoredContent),
+                      updatedAt: Date.now(),
+                    }
+                  : n,
+              ),
+              activeNoteId: snap.targetId,
+              toast: `Restored "${snap.label}"`,
+            };
+          }
+          return state;
+        }),
+
+      deleteSnapshot: (snapshotId) =>
+        set((state) => ({
+          snapshots: state.snapshots.filter((s) => s.id !== snapshotId),
+        })),
+
+      updateAiSettings: (patch) =>
+        set((state) => ({
+          aiSettings: { ...state.aiSettings, ...patch },
+        })),
+
+      replaceCanvasElements: (canvasId, elements, recordHistory = true) =>
+        set((state) => {
+          const idx = state.canvases.findIndex((c) => c.id === canvasId);
+          if (idx === -1) return state;
+          const cur = state.canvases[idx];
+          const nextHistory = recordHistory
+            ? pushHistory(state.history, cur.id, cur.elements)
+            : state.history;
+          const canvases = [...state.canvases];
+          canvases[idx] = {
+            ...cur,
+            elements: cloneElements(elements),
+            updatedAt: Date.now(),
+          };
+          return { canvases, history: nextHistory, selectedIds: [] };
+        }),
+
+      applyAutoLayout: (direction, onlySelected = false) =>
+        set((state) => {
+          const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
+          if (idx === -1) return state;
+          const canvas = state.canvases[idx];
+          const targetIds =
+            onlySelected && state.selectedIds.length >= 2
+              ? state.selectedIds
+              : undefined;
+          const patches = computeAutoLayout(canvas.elements, direction, targetIds);
+          if (patches.length === 0) return state;
+          const patchMap = new Map(patches.map((p) => [p.id, p.patch]));
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextElements = canvas.elements.map((el) => {
+            const p = patchMap.get(el.id);
+            return p ? { ...el, ...p } : el;
+          });
+          const canvases = [...state.canvases];
+          canvases[idx] = {
+            ...canvas,
+            elements: nextElements,
+            updatedAt: Date.now(),
+          };
+          return {
+            canvases,
+            history: nextHistory,
+            toast: `Auto-layout applied (${direction})`,
+          };
+        }),
+
+      openOrCreateDailyNote: (date = new Date()) => {
+        const state = get();
+        const yyyy = date.getFullYear();
+        const mm = String(date.getMonth() + 1).padStart(2, '0');
+        const dd = String(date.getDate()).padStart(2, '0');
+        const dateTitle = `${yyyy}-${mm}-${dd}`;
+
+        const existing = state.notes.find(
+          (n) => n.title.trim().toLowerCase() === dateTitle.toLowerCase(),
+        );
+        if (existing) {
+          set({ activeNoteId: existing.id });
+          return existing;
+        }
+
+        let dailyFolder = state.folders.find(
+          (f) => f.name.trim().toLowerCase() === 'daily',
+        );
+        if (!dailyFolder) {
+          dailyFolder = state.createFolder('Daily', null);
+        }
+        const tpl = NOTE_TEMPLATES.find((t) => t.id === 'note-tpl-daily');
+        const content = tpl
+          ? tpl.buildContent(dateTitle)
+          : `# ${dateTitle}\n\n#daily\n\n- [ ] `;
+        return state.createNote(dateTitle, dailyFolder.id, content);
+      },
+
+      createCanvasFromTemplate: (templateId) => {
+        const tpl = CANVAS_TEMPLATES.find((t) => t.id === templateId);
+        if (!tpl) return null;
+        const elements = tpl.buildElements();
+        const canvas: CanvasDocument = {
+          id: uid('canvas'),
+          title: tpl.title,
+          folderId: null,
+          elements,
+          background: 'transparent',
+          gridType: 'dots',
+          gridSize: 20,
+          snapToGrid: true,
+          defaultRenderStyle: tpl.renderStyle,
+          viewport: { x: 60, y: 50, zoom: 0.9 },
+          updatedAt: Date.now(),
+        };
+        set((state) => ({
+          canvases: [canvas, ...state.canvases],
+          activeCanvasId: canvas.id,
+          selectedIds: [],
+          activeView: 'canvas',
+          toast: `Created "${tpl.title}" from template`,
+        }));
+        return canvas;
+      },
+
+      importWorkspaceState: (data) =>
+        set((state) => {
+          const nextNotes = data.notes.length > 0 ? data.notes : state.notes;
+          const nextCanvases = data.canvases.length > 0 ? data.canvases : state.canvases;
+          return {
+            folders: data.folders,
+            notes: nextNotes,
+            canvases: nextCanvases,
+            activeNoteId: nextNotes[0]?.id || '',
+            activeCanvasId: nextCanvases[0]?.id || '',
+            selectedIds: [],
+            history: {},
+          };
+        }),
     }),
     {
       name: 'slatework-workspace-v1',
@@ -844,6 +1082,8 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         notes: state.notes,
         canvases: state.canvases,
         folders: state.folders,
+        snapshots: state.snapshots,
+        aiSettings: state.aiSettings,
       }),
     },
   ),

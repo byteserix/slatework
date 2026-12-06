@@ -13,23 +13,37 @@ export const STARTER_NOTES: NoteDocument[] = [
     folderId: 'folder-guide',
     tags: ['getting-started', 'guide'],
     updatedAt: Date.now() - 1000 * 60 * 5,
-    content: `# Welcome to Slatework
+    content: `---
+status: Active
+priority: High
+owner: Workspace
+---
+
+# Welcome to Slatework
 
 #getting-started #guide
 
 **Slatework** brings three complementary workflows together in one calm studio:
 - **Freehand Sketching**: Expressive hand-drawn shapes, sticky notes, freehand ink, and rapid idea boards.
 - **Structured Diagrams**: Precision vector architecture, magnetic connection ports, orthogonal connectors, UML/cloud blocks, and XML export.
-- **Connected Notes**: Bidirectional \`[[WikiLinks]]\`, \`#tag\` filtering, an interactive Knowledge Graph, and live \`![[Canvas]]\` embeds.
+- **Connected Notes**: Bidirectional \`[[WikiLinks]]\`, \`#tag\` filtering, an interactive Knowledge Graph, KaTeX math ($p_{99} < 50\\text{ms}$), and live \`![[Canvas]]\` embeds.
 
 > [!TIP] Quick Tip
-> Switch to **Split** view in the top bar to sketch diagrams on the left while editing Markdown notes on the right. Press \`Ctrl+K\` anytime to open the Command Palette.
+> Switch to **Split** view in the top bar to sketch diagrams on the left while reading notes on the right. Press \`Ctrl+K\` for commands or \`Ctrl+Shift+F\` for global search.
 
 ## Getting Started
 - [x] Explore the workspace and toggle dark or light mode
 - [ ] Review [[System Architecture]] and its linked diagram
 - [ ] Update milestones inside [[Product Roadmap]]
 - [ ] Browse connections between notes and canvases in Graph view
+
+## Quick Flow Preview
+\`\`\`mermaid
+flowchart LR
+  Idea(Idea) --> Sketch(Sketch Board)
+  Sketch --> Spec[Markdown Spec]
+  Spec --> Ship((Ship))
+\`\`\`
 
 ## Related Notes
 - Technical platform overview: [[System Architecture]]

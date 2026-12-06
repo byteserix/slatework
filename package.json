@@ -9,14 +9,18 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "highlight.js": "^11.12.0",
+    "katex": "^0.19.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "roughjs": "^4.6.6",
+    "yjs": "^13.6.33",
     "zustand": "^5.0.5"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.7",
+    "@types/katex": "^0.16.8",
     "@types/react": "^19.1.4",
     "@types/react-dom": "^19.1.4",
     "@vitejs/plugin-react": "^4.4.1",

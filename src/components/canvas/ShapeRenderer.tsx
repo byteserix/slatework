@@ -7,6 +7,7 @@ import {
   computeConnectorEndpoints,
   computeCurvedPath,
   computeOrthogonalPath,
+  computeWaypointConnectorPath,
   getShapeOutlinePath,
   Point,
 } from '../../utils/geometry';
@@ -186,7 +187,13 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
       let startRef = end;
       let endRef = start;
 
-      if (routing === 'orthogonal') {
+      if (element.waypoints && element.waypoints.length > 0) {
+        const res = computeWaypointConnectorPath(start, element.waypoints, end, routing);
+        d = res.d;
+        midpoint = res.midpoint;
+        startRef = res.startRef;
+        endRef = res.endRef;
+      } else if (routing === 'orthogonal') {
         const res = computeOrthogonalPath(
           start,
           end,
@@ -230,6 +237,7 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
     }, [
       element.type,
       element.routing,
+      element.waypoints,
       element.startPoint,
       element.endPoint,
       element.startBinding,
@@ -569,10 +577,11 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
         case 'frame':
         case 'note-card':
         case 'uml-class':
-        case 'server': {
+        case 'server':
+        case 'image': {
           const rx =
-            element.type === 'note-card'
-              ? 10
+            element.type === 'note-card' || element.type === 'image'
+              ? element.borderRadius ?? 10
               : element.type === 'server'
                 ? 8
                 : element.type === 'frame'
@@ -832,6 +841,27 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
         className={readOnly ? '' : 'cursor-pointer'}
         {...commonHandlers}
       >
+        {/* Image Element */}
+        {element.type === 'image' && (
+          <foreignObject x={0} y={0} width={w} height={h} style={{ pointerEvents: 'none' }}>
+            <div
+              className="w-full h-full overflow-hidden flex items-center justify-center bg-[var(--bg-elevated)]"
+              style={{ borderRadius: `${element.borderRadius ?? 10}px` }}
+            >
+              {element.imageDataUrl ? (
+                <img
+                  src={element.imageDataUrl}
+                  alt={element.text || 'Canvas image'}
+                  className="w-full h-full object-fill select-none pointer-events-none"
+                  draggable={false}
+                />
+              ) : (
+                <span className="text-xs text-[var(--text-muted)]">Image</span>
+              )}
+            </div>
+          </foreignObject>
+        )}
+
         {/* Body */}
         {element.type === 'text'
           ? renderCrispBody()
@@ -965,6 +995,7 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
         {element.type !== 'note-card' &&
           element.type !== 'frame' &&
           element.type !== 'uml-class' &&
+          element.type !== 'image' &&
           !isEditingText &&
           (element.text || element.subtext) && (
             <foreignObject

@@ -1,15 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   Columns2,
   FileText,
+  History,
+  LayoutGrid,
   Moon,
   Network,
   PenTool,
   Plus,
+  Presentation,
   RotateCcw,
   Search,
   Sparkles,
   Sun,
+  Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
@@ -18,6 +24,12 @@ import { WorkspaceView } from '../../types';
 interface CommandPaletteProps {
   isOpen: boolean;
   onClose: () => void;
+  onOpenAiAssistant: () => void;
+  onOpenCollab: () => void;
+  onOpenTemplates: () => void;
+  onOpenGlobalSearch: () => void;
+  onOpenSnapshots: () => void;
+  onStartPresentation: () => void;
 }
 
 interface PaletteItem {
@@ -56,7 +68,16 @@ function fuzzyScore(query: string, target: string): number {
   return qi === q.length ? score : -1;
 }
 
-export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose }) => {
+export const CommandPalette: React.FC<CommandPaletteProps> = ({
+  isOpen,
+  onClose,
+  onOpenAiAssistant,
+  onOpenCollab,
+  onOpenTemplates,
+  onOpenGlobalSearch,
+  onOpenSnapshots,
+  onStartPresentation,
+}) => {
   const notes = useWorkspaceStore((s) => s.notes);
   const canvases = useWorkspaceStore((s) => s.canvases);
   const theme = useWorkspaceStore((s) => s.theme);
@@ -66,6 +87,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
   const setActiveView = useWorkspaceStore((s) => s.setActiveView);
   const createNote = useWorkspaceStore((s) => s.createNote);
   const createCanvas = useWorkspaceStore((s) => s.createCanvas);
+  const openOrCreateDailyNote = useWorkspaceStore((s) => s.openOrCreateDailyNote);
+  const applyAutoLayout = useWorkspaceStore((s) => s.applyAutoLayout);
   const setTheme = useWorkspaceStore((s) => s.setTheme);
   const resetStarterVault = useWorkspaceStore((s) => s.resetStarterVault);
   const showToast = useWorkspaceStore((s) => s.showToast);
@@ -195,6 +218,133 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
         },
       },
       {
+        id: 'action-daily-note',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: "Open Today's Daily Note",
+        subtitle: 'Create or open today’s journal note',
+        keywords: 'daily note journal today',
+        icon: Calendar,
+        accentColor: 'var(--teal)',
+        run: () => {
+          openOrCreateDailyNote();
+          setActiveView('markdown');
+          onClose();
+        },
+      },
+      {
+        id: 'action-templates',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Templates & Mermaid Converter',
+        subtitle: 'Create from canvas/note templates or convert Mermaid',
+        keywords: 'templates mermaid diagram import export',
+        icon: LayoutGrid,
+        accentColor: 'var(--accent)',
+        run: () => {
+          onClose();
+          onOpenTemplates();
+        },
+      },
+      {
+        id: 'action-global-search',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Global Full-Text Search (Ctrl+Shift+F)',
+        subtitle: 'Search across all notes, tags, canvases, and shapes',
+        keywords: 'global search find fulltext',
+        icon: Search,
+        accentColor: 'var(--accent)',
+        run: () => {
+          onClose();
+          onOpenGlobalSearch();
+        },
+      },
+      {
+        id: 'action-ai',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'AI Diagram & Note Assistant',
+        subtitle: 'Generate diagrams from prompts, summarize canvases, suggest links',
+        keywords: 'ai assistant generate prompt summarize',
+        icon: Sparkles,
+        accentColor: 'var(--accent)',
+        run: () => {
+          onClose();
+          onOpenAiAssistant();
+        },
+      },
+      {
+        id: 'action-presentation',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Start Presentation Mode',
+        subtitle: 'Present canvas frames as fullscreen slides',
+        keywords: 'presentation slides frames fullscreen',
+        icon: Presentation,
+        accentColor: 'var(--amber)',
+        run: () => {
+          onClose();
+          onStartPresentation();
+        },
+      },
+      {
+        id: 'action-snapshots',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Version Snapshots',
+        subtitle: 'Save or restore canvas and note checkpoints',
+        keywords: 'snapshots version history checkpoint restore',
+        icon: History,
+        accentColor: 'var(--accent)',
+        run: () => {
+          onClose();
+          onOpenSnapshots();
+        },
+      },
+      {
+        id: 'action-collab',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Collaborate, Share Link & Local Sync',
+        subtitle: 'Live CRDT room, read-only share URL, or disk folder sync',
+        keywords: 'collaborate live room webrtc share link disk folder sync',
+        icon: Users,
+        accentColor: 'var(--teal)',
+        run: () => {
+          onClose();
+          onOpenCollab();
+        },
+      },
+      {
+        id: 'action-layout-tb',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Auto-Layout Canvas (Top-Down)',
+        subtitle: 'Organize connected nodes top to bottom',
+        keywords: 'auto layout arrange top down hierarchical',
+        icon: Wand2,
+        accentColor: 'var(--teal)',
+        run: () => {
+          applyAutoLayout('TB');
+          onClose();
+        },
+      },
+      {
+        id: 'action-layout-lr',
+        category: 'action',
+        categoryLabel: 'Action',
+        title: 'Auto-Layout Canvas (Left-Right)',
+        subtitle: 'Organize connected nodes left to right',
+        keywords: 'auto layout arrange left right horizontal',
+        icon: Wand2,
+        accentColor: 'var(--teal)',
+        run: () => {
+          applyAutoLayout('LR');
+          onClose();
+        },
+      },
+      {
         id: 'action-toggle-theme',
         category: 'action',
         categoryLabel: 'Action',
@@ -236,10 +386,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose 
     setActiveView,
     createNote,
     createCanvas,
+    openOrCreateDailyNote,
+    applyAutoLayout,
     setTheme,
     resetStarterVault,
     showToast,
     onClose,
+    onOpenAiAssistant,
+    onOpenCollab,
+    onOpenTemplates,
+    onOpenGlobalSearch,
+    onOpenSnapshots,
+    onStartPresentation,
   ]);
 
   const filteredItems = useMemo(() => {

@@ -25,7 +25,8 @@ export type ShapeType =
   | 'server'
   | 'database'
   | 'client'
-  | 'queue';
+  | 'queue'
+  | 'image';
 
 export type ToolType =
   | 'select'
@@ -73,6 +74,9 @@ export interface CanvasElement {
   fontSize: number;
   textAlign: 'left' | 'center' | 'right';
   points?: Array<{ x: number; y: number }>;
+  waypoints?: Array<{ x: number; y: number }>;
+  imageDataUrl?: string;
+  imageAspectRatio?: number;
   startBinding?: ElementBinding | null;
   endBinding?: ElementBinding | null;
   startPoint?: { x: number; y: number };
@@ -135,4 +139,28 @@ export interface GraphEdge {
   source: string;
   target: string;
   kind: 'wikilink' | 'embed' | 'canvas-link' | 'tag';
+}
+
+export interface WorkspaceSnapshot {
+  id: string;
+  targetType: 'canvas' | 'note';
+  targetId: string;
+  label: string;
+  createdAt: number;
+  data: CanvasElement[] | string;
+}
+
+export interface AiSettings {
+  provider: 'local' | 'gemini' | 'openai';
+  apiKey: string;
+  model: string;
+}
+
+export interface RemotePeer {
+  id: string;
+  name: string;
+  color: string;
+  cursor?: { x: number; y: number };
+  canvasId?: string;
+  lastSeen: number;
 }

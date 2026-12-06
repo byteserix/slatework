@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Calendar,
   ChevronDown,
   ChevronRight,
   FilePlus2,
@@ -24,6 +25,7 @@ import { extractTags, getBacklinksForNote } from '../../utils/links';
 export interface VaultExplorerProps {
   onSelectNote: (noteId: string) => void;
   onSelectCanvas: (canvasId: string) => void;
+  onOpenTemplates?: () => void;
 }
 
 type RenameTarget = {
@@ -35,6 +37,7 @@ type RenameTarget = {
 export const VaultExplorer: React.FC<VaultExplorerProps> = ({
   onSelectNote,
   onSelectCanvas,
+  onOpenTemplates,
 }) => {
   const {
     notes,
@@ -57,6 +60,7 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
     createFolder,
     toggleFolderCollapse,
     deleteFolder,
+    openOrCreateDailyNote,
   } = useWorkspaceStore();
 
   const [renameTarget, setRenameTarget] = useState<RenameTarget>(null);
@@ -423,21 +427,21 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
         </div>
 
         {/* Clean single-row actions */}
-        <div className="relative flex items-center gap-1.5">
+        <div className="relative flex items-center gap-1">
           <button
             type="button"
             onClick={() => handleCreateNote(null)}
-            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition-colors cursor-pointer"
+            className="flex-1 min-w-0 flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap bg-[var(--accent-soft)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition-colors cursor-pointer"
           >
             <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
             <span>+ Note</span>
           </button>
 
-          <div className="relative flex-1">
+          <div className="relative flex-1 min-w-0">
             <button
               type="button"
               onClick={() => setShowCanvasMenu((prev) => !prev)}
-              className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap bg-[var(--teal-soft)] text-[var(--teal)] hover:bg-[var(--teal)] hover:text-white transition-colors cursor-pointer"
+              className="w-full flex items-center justify-center gap-1 px-1.5 py-1.5 rounded-lg text-[11px] font-medium whitespace-nowrap bg-[var(--teal-soft)] text-[var(--teal)] hover:bg-[var(--teal)] hover:text-white transition-colors cursor-pointer"
             >
               <LayoutDashboard className="w-3.5 h-3.5 shrink-0" />
               <span>+ Canvas</span>
@@ -463,9 +467,38 @@ export const VaultExplorer: React.FC<VaultExplorerProps> = ({
                   <PenTool className="w-3.5 h-3.5 text-[var(--amber)] shrink-0" />
                   <span>Sketch Board</span>
                 </button>
+                {onOpenTemplates && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCanvasMenu(false);
+                        onOpenTemplates();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] text-left text-[var(--accent-hover)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>From Template...</span>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            title="Today's Daily Note"
+            aria-label="Open Daily Note"
+            onClick={() => {
+              const daily = openOrCreateDailyNote();
+              onSelectNote(daily.id);
+            }}
+            className="flex items-center justify-center p-1.5 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer shrink-0"
+          >
+            <Calendar className="w-3.5 h-3.5" />
+          </button>
 
           <button
             type="button"

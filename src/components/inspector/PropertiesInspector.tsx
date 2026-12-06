@@ -38,6 +38,8 @@ import {
   Ungroup,
   Unlock,
 } from 'lucide-react';
+import { Network } from 'lucide-react';
+import { LocalGraphWidget } from '../graph/LocalGraphWidget';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import {
   ArrowHead,
@@ -115,6 +117,7 @@ const SHAPE_TYPE_LABELS: Record<ShapeType, string> = {
   database: 'Database',
   client: 'Client',
   queue: 'Queue',
+  image: 'Image',
 };
 
 const ARROW_OPTIONS: Array<{ value: ArrowHead; label: string }> = [
@@ -242,7 +245,21 @@ const NoteInspector: React.FC<{
       </div>
 
       <div className="p-4 space-y-5">
-        <section>
+        <CollapsibleSection
+          icon={<Network size={12} />}
+          title="Local Graph"
+          defaultOpen={true}
+        >
+          <LocalGraphWidget
+            noteId={note.id}
+            notes={notes}
+            canvases={canvases}
+            onOpenNote={handleOpenNoteId}
+            onOpenCanvas={(cid) => setActiveCanvas(cid)}
+          />
+        </CollapsibleSection>
+
+        <section className="pt-3.5 border-t border-[var(--border-subtle)]">
           <SectionTitle icon={<ListTree size={12} />} title="Outline" badge={headings.length} />
           {headings.length === 0 ? (
             <p className="text-xs text-[var(--text-muted)] italic">

@@ -285,6 +285,49 @@ export function computeCurvedPath(
 }
 
 /**
+ * Computes connector path when user-defined waypoints exist.
+ */
+export function computeWaypointConnectorPath(
+  start: Point,
+  waypoints: Point[],
+  end: Point,
+  routing: CanvasElement['routing'] = 'orthogonal',
+): { d: string; points: Point[]; midpoint: Point; startRef: Point; endRef: Point } {
+  const pts: Point[] = [start, ...waypoints, end];
+  if (routing === 'curved' && pts.length >= 3) {
+    let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i].x + pts[i + 1].x) / 2;
+      const my = (pts[i].y + pts[i + 1].y) / 2;
+      d += ` Q ${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+    return {
+      d,
+      points: pts,
+      midpoint: polylineMidpoint(pts),
+      startRef: pts[1],
+      endRef: pts[pts.length - 2],
+    };
+  }
+
+  const d =
+    `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} ` +
+    pts
+      .slice(1)
+      .map((p) => `L ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ');
+  return {
+    d,
+    points: pts,
+    midpoint: polylineMidpoint(pts),
+    startRef: pts[1] ?? end,
+    endRef: pts[pts.length - 2] ?? start,
+  };
+}
+
+/**
  * Returns the world-space axis-aligned bounding box of any CanvasElement,
  * including dynamically bound connectors and multi-point freepaths.
  */
@@ -295,7 +338,9 @@ export function getElementBounds(
   if (el.type === 'connector') {
     const { start, end } = computeConnectorEndpoints(el, allElements);
     let pts: Point[] = [start, end];
-    if ((el.routing || 'orthogonal') === 'orthogonal') {
+    if (el.waypoints && el.waypoints.length > 0) {
+      pts = [start, ...el.waypoints, end];
+    } else if ((el.routing || 'orthogonal') === 'orthogonal') {
       pts = computeOrthogonalPath(start, end, el.startBinding?.port, el.endBinding?.port).points;
     } else if (el.routing === 'curved') {
       const curved = computeCurvedPath(start, end, el.startBinding?.port, el.endBinding?.port);
@@ -371,6 +416,21 @@ export function hitTestElement(
     const { start, end } = computeConnectorEndpoints(el, allElements);
     const tol = Math.max(9, (el.strokeWidth || 2) + 7);
     const routing = el.routing || 'orthogonal';
+    if (el.waypoints && el.waypoints.length > 0) {
+      const { points, midpoint } = computeWaypointConnectorPath(
+        start,
+        el.waypoints,
+        end,
+        routing,
+      );
+      if (el.text && Math.hypot(point.x - midpoint.x, point.y - midpoint.y) <= 28) {
+        return true;
+      }
+      for (let i = 0; i < points.length - 1; i++) {
+        if (distToSegment(point, points[i], points[i + 1]) <= tol) return true;
+      }
+      return false;
+    }
     if (routing === 'straight') {
       return distToSegment(point, start, end) <= tol;
     }
@@ -695,7 +755,13 @@ export function exportCanvasToSvg(
       let startRef = end;
       let endRef = start;
 
-      if (routing === 'orthogonal') {
+      if (el.waypoints && el.waypoints.length > 0) {
+        const res = computeWaypointConnectorPath(start, el.waypoints, end, routing);
+        pathD = res.d;
+        midpoint = res.midpoint;
+        startRef = res.startRef;
+        endRef = res.endRef;
+      } else if (routing === 'orthogonal') {
         const res = computeOrthogonalPath(start, end, el.startBinding?.port, el.endBinding?.port);
         pathD = res.d;
         midpoint = res.midpoint;
@@ -752,6 +818,22 @@ export function exportCanvasToSvg(
         `<g transform="translate(${el.x.toFixed(1)}, ${el.y.toFixed(1)})" opacity="${opacity}">` +
           `<path d="${d}" fill="none" stroke="${escapeXml(el.strokeColor)}" stroke-width="${el.strokeWidth}" stroke-linecap="round" stroke-linejoin="round"${dashAttr} />` +
           `</g>`,
+      );
+      continue;
+    }
+
+    if (el.type === 'image') {
+      const w = el.width;
+      const h = el.height;
+      const rot = el.rotation
+        ? ` rotate(${el.rotation.toFixed(1)}, ${(w / 2).toFixed(1)}, ${(h / 2).toFixed(1)})`
+        : '';
+      const imgTag = el.imageDataUrl
+        ? `<image href="${escapeXml(el.imageDataUrl)}" x="0" y="0" width="${w.toFixed(1)}" height="${h.toFixed(1)}" preserveAspectRatio="none" />`
+        : '';
+      const borderTag = `<rect x="0" y="0" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="${el.borderRadius ?? 8}" fill="none" stroke="${escapeXml(el.strokeColor)}" stroke-width="${el.strokeWidth}"${dashAttr} />`;
+      chunks.push(
+        `<g transform="translate(${el.x.toFixed(1)}, ${el.y.toFixed(1)})${rot}" opacity="${opacity}">${imgTag}${borderTag}</g>`,
       );
       continue;
     }
