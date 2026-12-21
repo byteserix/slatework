@@ -5,7 +5,7 @@
 **Visual Notes & Diagrams Studio** — combining expressive freehand sketching, structured vector diagramming, and connected Markdown knowledge management in one calm workspace.  
 *Built by [ByteSerix](https://byteserix-hub.vercel.app).*
 
-**Live App:** https://slatework.vercel.app
+**Live App:** https://slatework-coral.vercel.app
 
 ## Features
 
