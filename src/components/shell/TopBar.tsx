@@ -3,6 +3,7 @@ import {
   Calendar,
   Code2,
   Columns2,
+  ExternalLink,
   FileCode2,
   FileJson,
   FileText,
@@ -265,6 +266,15 @@ export const TopBar: React.FC<TopBarProps> = ({
           >
             Slatework
           </span>
+          <a
+            href="https://byteserix-hub.vercel.app"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden xl:inline font-mono text-[10px] uppercase tracking-wider hover:opacity-100 opacity-70 transition-opacity"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            by ByteSerix
+          </a>
         </div>
 
         <span className="hidden lg:inline text-[var(--border)]">/</span>
@@ -580,6 +590,26 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset Sample Workspace</span>
               </button>
+
+              <div className="my-1.5 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+              <a
+                href="https://byteserix-hub.vercel.app"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+              >
+                <span>More projects by ByteSerix</span>
+                <ExternalLink className="w-3 h-3 opacity-60" />
+              </a>
+              <a
+                href="https://github.com/byteserix/slatework"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-xs hover:bg-[var(--bg-hover)] text-[var(--text-secondary)]"
+              >
+                <span>GitHub (byteserix/slatework)</span>
+                <ExternalLink className="w-3 h-3 opacity-60" />
+              </a>
             </div>
           )}
         </div>
