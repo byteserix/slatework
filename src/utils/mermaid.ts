@@ -7,7 +7,17 @@ const uid = (prefix: string) =>
 interface ParsedNodeDef {
   key: string;
   label: string;
+  subtext?: string;
   type: ShapeType;
+}
+
+interface ParsedEdgeDef {
+  from: string;
+  to: string;
+  label: string;
+  dashed: boolean;
+  thick?: boolean;
+  bidirectional?: boolean;
 }
 
 const COLOR_CYCLE = [
@@ -47,101 +57,14 @@ function parseNodeToken(rawToken: string): ParsedNodeDef {
   return { key, label: token, type: 'rounded-rect' };
 }
 
-/**
- * Parses Mermaid flowchart / graph syntax into auto-laid-out CanvasElements.
- */
-export function parseMermaidToCanvasElements(
-  code: string,
-  renderStyle: RenderStyle = 'crisp',
+function buildElementsFromGraph(
+  nodeMap: Map<string, ParsedNodeDef>,
+  edges: ParsedEdgeDef[],
+  subgraphs: Array<{ title: string; members: string[] }>,
+  direction: LayoutDirection,
+  renderStyle: RenderStyle,
 ): CanvasElement[] {
-  const lines = code
-    .split(/[\r\n;]+/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('%%'));
-
-  let direction: LayoutDirection = 'LR';
-  const nodeMap = new Map<string, ParsedNodeDef>();
-  const edges: Array<{ from: string; to: string; label: string; dashed: boolean }> = [];
-
-  const ensureNode = (def: ParsedNodeDef) => {
-    const existing = nodeMap.get(def.key);
-    if (!existing) {
-      nodeMap.set(def.key, def);
-    } else if (def.label !== def.key) {
-      nodeMap.set(def.key, def);
-    }
-  };
-
-  for (const line of lines) {
-    const headerMatch = /^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)/i.exec(line);
-    if (headerMatch) {
-      const dir = headerMatch[1].toUpperCase();
-      direction = dir === 'LR' || dir === 'RL' ? 'LR' : 'TB';
-      continue;
-    }
-
-    if (/^(?:subgraph|end|classDef|class|style|linkStyle)\b/i.test(line)) {
-      continue;
-    }
-
-    // Match edge forms:
-    // A -->|label| B
-    // A -- label --> B
-    // A -.-> B / A ==> B / A --> B
-    const pipeEdge = /^(.+?)\s*(-->|-.->|==>|--o|--x)\s*\|([^|]*)\|\s*(.+?);?$/.exec(line);
-    if (pipeEdge) {
-      const left = parseNodeToken(pipeEdge[1]);
-      const right = parseNodeToken(pipeEdge[4]);
-      ensureNode(left);
-      ensureNode(right);
-      edges.push({
-        from: left.key,
-        to: right.key,
-        label: pipeEdge[3].trim(),
-        dashed: pipeEdge[2].includes('.'),
-      });
-      continue;
-    }
-
-    const textArrowEdge = /^(.+?)\s*--\s+(.+?)\s+(-->|-.->)\s*(.+?);?$/.exec(line);
-    if (textArrowEdge) {
-      const left = parseNodeToken(textArrowEdge[1]);
-      const right = parseNodeToken(textArrowEdge[4]);
-      ensureNode(left);
-      ensureNode(right);
-      edges.push({
-        from: left.key,
-        to: right.key,
-        label: textArrowEdge[2].trim(),
-        dashed: textArrowEdge[3].includes('.'),
-      });
-      continue;
-    }
-
-    const simpleEdge = /^(.+?)\s*(-->|-.->|==>|---)\s*(.+?);?$/.exec(line);
-    if (simpleEdge) {
-      const left = parseNodeToken(simpleEdge[1]);
-      const right = parseNodeToken(simpleEdge[3]);
-      ensureNode(left);
-      ensureNode(right);
-      edges.push({
-        from: left.key,
-        to: right.key,
-        label: '',
-        dashed: simpleEdge[2].includes('.'),
-      });
-      continue;
-    }
-
-    // Standalone node declaration
-    const standalone = parseNodeToken(line.replace(/;$/, ''));
-    if (standalone.key) {
-      ensureNode(standalone);
-    }
-  }
-
   if (nodeMap.size === 0) return [];
-
   const isSketch = renderStyle === 'sketch';
   const idByKey = new Map<string, string>();
   const elements: CanvasElement[] = [];
@@ -153,13 +76,23 @@ export function parseMermaidToCanvasElements(
     const palette = COLOR_CYCLE[colorIdx % COLOR_CYCLE.length];
     colorIdx += 1;
 
+    const lineCount = def.subtext ? def.subtext.split('\n').length : 0;
     const w =
-      def.type === 'database'
-        ? 140
+      def.type === 'uml-class'
+        ? Math.max(190, Math.min(280, Math.max(def.label.length, 18) * 8.5 + 32))
+        : def.type === 'database'
+          ? 140
+          : def.type === 'diamond'
+            ? 165
+            : Math.max(150, Math.min(240, def.label.length * 8 + 46));
+    const h =
+      def.type === 'uml-class'
+        ? Math.max(96, 54 + lineCount * 19)
         : def.type === 'diamond'
-          ? 165
-          : Math.max(150, Math.min(240, def.label.length * 8 + 46));
-    const h = def.type === 'diamond' ? 105 : def.type === 'database' ? 100 : 80;
+          ? 105
+          : def.type === 'database'
+            ? 100
+            : 80;
 
     elements.push({
       id,
@@ -169,19 +102,20 @@ export function parseMermaidToCanvasElements(
       width: w,
       height: h,
       text: def.label,
+      ...(def.subtext ? { subtext: def.subtext } : {}),
       renderStyle,
       roughness: isSketch ? 1.6 : 0,
       seed: Math.floor(Math.random() * 90000) + 100,
       strokeColor: palette.stroke,
       fillColor: palette.fill,
-      fillStyle: isSketch ? 'hachure' : 'solid',
+      fillStyle: def.type === 'uml-class' ? 'solid' : isSketch ? 'hachure' : 'solid',
       strokeWidth: 2,
       strokeDash: 'solid',
       opacity: 1,
       borderRadius: def.type === 'rounded-rect' ? 12 : 0,
-      fontFamily: isSketch ? 'sketch' : 'sans',
-      fontSize: isSketch ? 18 : 13,
-      textAlign: 'center',
+      fontFamily: isSketch && def.type !== 'uml-class' ? 'sketch' : def.type === 'uml-class' ? 'mono' : 'sans',
+      fontSize: def.type === 'uml-class' ? 12 : isSketch ? 18 : 13,
+      textAlign: def.type === 'uml-class' ? 'left' : 'center',
     });
   }
 
@@ -200,17 +134,17 @@ export function parseMermaidToCanvasElements(
       renderStyle,
       roughness: isSketch ? 1.5 : 0,
       seed: Math.floor(Math.random() * 90000) + 100,
-      strokeColor: '#94a3b8',
+      strokeColor: edge.thick ? '#818cf8' : '#94a3b8',
       fillColor: 'transparent',
       fillStyle: 'none',
-      strokeWidth: 2,
+      strokeWidth: edge.thick ? 3 : 2,
       strokeDash: edge.dashed ? 'dashed' : 'solid',
       opacity: 1,
       fontFamily: isSketch ? 'sketch' : 'mono',
       fontSize: 11,
       textAlign: 'center',
       routing: isSketch ? 'curved' : 'orthogonal',
-      startArrow: 'none',
+      startArrow: edge.bidirectional ? 'arrow' : 'none',
       endArrow: 'arrow',
       startBinding: { elementId: srcId, port: direction === 'LR' ? 'right' : 'bottom' },
       endBinding: { elementId: dstId, port: direction === 'LR' ? 'left' : 'top' },
@@ -219,10 +153,251 @@ export function parseMermaidToCanvasElements(
 
   const patches = computeAutoLayout(elements, direction);
   const patchMap = new Map(patches.map((p) => [p.id, p.patch]));
-  return elements.map((el) => {
+  const laidOut = elements.map((el) => {
     const p = patchMap.get(el.id);
     return p ? { ...el, ...p } : el;
   });
+
+  // Create surrounding frame elements for Mermaid subgraphs (placed behind member nodes!)
+  const frames: CanvasElement[] = [];
+  const elById = new Map(laidOut.map((el) => [el.id, el]));
+  for (const sg of subgraphs) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const memberKey of sg.members) {
+      const mId = idByKey.get(memberKey);
+      const mEl = mId ? elById.get(mId) : undefined;
+      if (!mEl) continue;
+      minX = Math.min(minX, mEl.x);
+      minY = Math.min(minY, mEl.y);
+      maxX = Math.max(maxX, mEl.x + mEl.width);
+      maxY = Math.max(maxY, mEl.y + mEl.height);
+    }
+    if (!Number.isFinite(minX)) continue;
+    frames.push({
+      id: uid('mmd-f'),
+      type: 'frame',
+      x: minX - 28,
+      y: minY - 46,
+      width: Math.max(200, maxX - minX + 56),
+      height: Math.max(140, maxY - minY + 74),
+      text: sg.title,
+      renderStyle,
+      roughness: 0,
+      seed: Math.floor(Math.random() * 90000) + 100,
+      strokeColor: '#64748b',
+      fillColor: 'rgba(99, 102, 241, 0.05)',
+      fillStyle: 'solid',
+      strokeWidth: 1.5,
+      strokeDash: 'dashed',
+      opacity: 1,
+      fontFamily: 'sans',
+      fontSize: 12,
+      textAlign: 'left',
+    });
+  }
+
+  return [...frames, ...laidOut];
+}
+
+function parseErDiagram(rawLines: string[], renderStyle: RenderStyle): CanvasElement[] {
+  const nodeMap = new Map<string, ParsedNodeDef>();
+  const edges: ParsedEdgeDef[] = [];
+  let activeEntity: string | null = null;
+  let entityFields: string[] = [];
+
+  for (const line of rawLines) {
+    if (/^erDiagram\b/i.test(line)) continue;
+    if (activeEntity) {
+      if (line === '}') {
+        const existing = nodeMap.get(activeEntity);
+        nodeMap.set(activeEntity, {
+          key: activeEntity,
+          label: existing?.label ?? activeEntity,
+          subtext: entityFields.join('\n'),
+          type: 'uml-class',
+        });
+        activeEntity = null;
+        entityFields = [];
+      } else {
+        entityFields.push(line.replace(/["']/g, ''));
+      }
+      continue;
+    }
+
+    const openEntity = /^([A-Za-z0-9_]+)\s*\{$/.exec(line);
+    if (openEntity) {
+      activeEntity = openEntity[1];
+      entityFields = [];
+      if (!nodeMap.has(activeEntity)) {
+        nodeMap.set(activeEntity, { key: activeEntity, label: activeEntity, type: 'uml-class' });
+      }
+      continue;
+    }
+
+    const relMatch = /^([A-Za-z0-9_]+)\s+([|}{o.-]+)\s+([A-Za-z0-9_]+)\s*(?::\s*(.+))?$/.exec(line);
+    if (relMatch) {
+      const from = relMatch[1];
+      const rel = relMatch[2];
+      const to = relMatch[3];
+      const label = (relMatch[4] ?? '').replace(/^["']|["']$/g, '').trim();
+      if (!nodeMap.has(from)) nodeMap.set(from, { key: from, label: from, type: 'uml-class' });
+      if (!nodeMap.has(to)) nodeMap.set(to, { key: to, label: to, type: 'uml-class' });
+      edges.push({
+        from,
+        to,
+        label,
+        dashed: rel.includes('.'),
+      });
+    }
+  }
+
+  return buildElementsFromGraph(nodeMap, edges, [], 'LR', renderStyle);
+}
+
+function parseSequenceDiagram(rawLines: string[], renderStyle: RenderStyle): CanvasElement[] {
+  const nodeMap = new Map<string, ParsedNodeDef>();
+  const edges: ParsedEdgeDef[] = [];
+
+  for (const line of rawLines) {
+    if (/^sequenceDiagram\b/i.test(line)) continue;
+    const partMatch = /^(participant|actor)\s+([A-Za-z0-9_-]+)(?:\s+as\s+(.+))?$/i.exec(line);
+    if (partMatch) {
+      const key = partMatch[2];
+      const label = (partMatch[3] ?? key).trim();
+      nodeMap.set(key, {
+        key,
+        label,
+        type: partMatch[1].toLowerCase() === 'actor' ? 'ellipse' : 'rounded-rect',
+      });
+      continue;
+    }
+    const msgMatch = /^([A-Za-z0-9_-]+)\s*(-->>|->>|-->|->)\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line);
+    if (msgMatch) {
+      const from = msgMatch[1];
+      const arrow = msgMatch[2];
+      const to = msgMatch[3];
+      const label = msgMatch[4].trim();
+      if (!nodeMap.has(from)) nodeMap.set(from, { key: from, label: from, type: 'rounded-rect' });
+      if (!nodeMap.has(to)) nodeMap.set(to, { key: to, label: to, type: 'rounded-rect' });
+      edges.push({
+        from,
+        to,
+        label,
+        dashed: arrow.startsWith('--'),
+      });
+    }
+  }
+
+  return buildElementsFromGraph(nodeMap, edges, [], 'LR', renderStyle);
+}
+
+/**
+ * Parses Mermaid flowchart/graph (with subgraphs, chained edges, & groups),
+ * sequenceDiagram, and erDiagram syntax into auto-laid-out CanvasElements.
+ */
+export function parseMermaidToCanvasElements(
+  code: string,
+  renderStyle: RenderStyle = 'crisp',
+): CanvasElement[] {
+  const lines = code
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('%%'));
+
+  if (lines.length === 0) return [];
+  if (/^erDiagram\b/i.test(lines[0])) {
+    return parseErDiagram(lines, renderStyle);
+  }
+  if (/^sequenceDiagram\b/i.test(lines[0])) {
+    return parseSequenceDiagram(lines, renderStyle);
+  }
+
+  let direction: LayoutDirection = 'LR';
+  const nodeMap = new Map<string, ParsedNodeDef>();
+  const edges: ParsedEdgeDef[] = [];
+  const subgraphs: Array<{ title: string; members: string[] }> = [];
+  const sgStack: Array<{ title: string; members: string[] }> = [];
+
+  const ensureNode = (def: ParsedNodeDef) => {
+    const existing = nodeMap.get(def.key);
+    if (!existing || def.label !== def.key) {
+      nodeMap.set(def.key, def);
+    }
+    for (const sg of sgStack) {
+      if (!sg.members.includes(def.key)) sg.members.push(def.key);
+    }
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/;$/, '').trim();
+    const headerMatch = /^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)/i.exec(line);
+    if (headerMatch) {
+      const dir = headerMatch[1].toUpperCase();
+      direction = dir === 'LR' || dir === 'RL' ? 'LR' : 'TB';
+      continue;
+    }
+
+    const sgMatch = /^subgraph\s+(?:[A-Za-z0-9_-]+\s*\[(.+?)\]|(.+))$/i.exec(line);
+    if (sgMatch) {
+      const title = (sgMatch[1] || sgMatch[2] || 'Group').replace(/^["']|["']$/g, '').trim();
+      const sg = { title, members: [] as string[] };
+      sgStack.push(sg);
+      subgraphs.push(sg);
+      continue;
+    }
+    if (/^end$/i.test(line)) {
+      sgStack.pop();
+      continue;
+    }
+    if (/^(?:classDef|class|style|linkStyle)\b/i.test(line)) {
+      continue;
+    }
+
+    // Handle chained edges (A --> B --> C) and & multi-node groups (A & B --> C)
+    const tokenParts = line.split(/\s*(<-->|o--o|-.->|==>|-->|--o|--x|---)\s*/);
+    if (tokenParts.length >= 3) {
+      for (let i = 0; i < tokenParts.length - 2; i += 2) {
+        const leftGroup = tokenParts[i];
+        const arrow = tokenParts[i + 1];
+        let rightRaw = tokenParts[i + 2];
+        let label = '';
+        const pipeLabel = /^\|([^|]*)\|\s*(.+)$/.exec(rightRaw);
+        if (pipeLabel) {
+          label = pipeLabel[1].trim();
+          rightRaw = pipeLabel[2].trim();
+        }
+        const leftTokens = leftGroup.split(/\s*&\s*/).map((s) => s.trim()).filter(Boolean);
+        const rightTokens = rightRaw.split(/\s*&\s*/).map((s) => s.trim()).filter(Boolean);
+        for (const lt of leftTokens) {
+          const lDef = parseNodeToken(lt);
+          ensureNode(lDef);
+          for (const rt of rightTokens) {
+            const rDef = parseNodeToken(rt);
+            ensureNode(rDef);
+            edges.push({
+              from: lDef.key,
+              to: rDef.key,
+              label,
+              dashed: arrow.includes('.'),
+              thick: arrow === '==>',
+              bidirectional: arrow === '<-->' || arrow === 'o--o',
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    const standalone = parseNodeToken(line);
+    if (standalone.key) {
+      ensureNode(standalone);
+    }
+  }
+
+  return buildElementsFromGraph(nodeMap, edges, subgraphs, direction, renderStyle);
 }
 
 function sanitizeMermaidId(raw: string, index: number): string {
@@ -250,29 +425,72 @@ function wrapMermaidNode(id: string, el: CanvasElement): string {
 }
 
 /**
- * Exports a CanvasDocument into clean Mermaid flowchart syntax.
+ * Exports a CanvasDocument into Mermaid flowchart syntax, preserving subgraphs (frames),
+ * inferred direction (LR/TB), and arrow styles (dashed, thick, bidirectional).
  */
 export function exportCanvasToMermaid(canvas: CanvasDocument): string {
   const visible = canvas.elements.filter((e) => !e.hidden);
+  const frames = visible.filter((e) => e.type === 'frame');
   const nodes = visible.filter(
     (e) => e.type !== 'connector' && e.type !== 'freepath' && e.type !== 'frame',
   );
   const connectors = visible.filter((e) => e.type === 'connector');
 
-  const idToMmd = new Map<string, string>();
-  const lines: string[] = ['flowchart LR'];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const n of nodes) {
+    minX = Math.min(minX, n.x);
+    maxX = Math.max(maxX, n.x + n.width);
+    minY = Math.min(minY, n.y);
+    maxY = Math.max(maxY, n.y + n.height);
+  }
+  const direction = maxY - minY > (maxX - minX) * 1.15 ? 'TD' : 'LR';
 
+  const idToMmd = new Map<string, string>();
   nodes.forEach((n, idx) => {
-    const mmdId = sanitizeMermaidId(n.id, idx);
-    idToMmd.set(n.id, mmdId);
-    lines.push(`  ${wrapMermaidNode(mmdId, n)}`);
+    idToMmd.set(n.id, sanitizeMermaidId(n.id, idx));
   });
+
+  const lines: string[] = [`flowchart ${direction}`];
+  const groupedNodeIds = new Set<string>();
+
+  frames.forEach((frame, fIdx) => {
+    const inside = nodes.filter(
+      (n) =>
+        n.x >= frame.x &&
+        n.y >= frame.y &&
+        n.x + n.width <= frame.x + frame.width &&
+        n.y + n.height <= frame.y + frame.height,
+    );
+    if (inside.length === 0) return;
+    const sgTitle = (frame.text || `Group ${fIdx + 1}`).replace(/["\n]/g, ' ').trim();
+    lines.push(`  subgraph sg_${fIdx}["${sgTitle}"]`);
+    for (const n of inside) {
+      groupedNodeIds.add(n.id);
+      lines.push(`    ${wrapMermaidNode(idToMmd.get(n.id)!, n)}`);
+    }
+    lines.push('  end');
+  });
+
+  for (const n of nodes) {
+    if (groupedNodeIds.has(n.id)) continue;
+    lines.push(`  ${wrapMermaidNode(idToMmd.get(n.id)!, n)}`);
+  }
 
   for (const c of connectors) {
     const src = c.startBinding?.elementId ? idToMmd.get(c.startBinding.elementId) : null;
     const dst = c.endBinding?.elementId ? idToMmd.get(c.endBinding.elementId) : null;
     if (!src || !dst) continue;
-    const arrow = c.strokeDash === 'dashed' ? '-.->' : '-->';
+    const arrow =
+      c.startArrow && c.startArrow !== 'none' && c.endArrow && c.endArrow !== 'none'
+        ? '<-->'
+        : c.strokeDash === 'dashed'
+          ? '-.->'
+          : (c.strokeWidth || 2) >= 3
+            ? '==>'
+            : '-->';
     const label = c.text?.trim();
     if (label) {
       lines.push(`  ${src} ${arrow}|${label.replace(/\|/g, '/')}| ${dst}`);

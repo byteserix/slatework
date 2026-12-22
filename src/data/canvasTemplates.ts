@@ -42,6 +42,112 @@ function baseEl(partial: Partial<CanvasElement> & { type: CanvasElement['type'];
 
 export const CANVAS_TEMPLATES: CanvasTemplate[] = [
   {
+    id: 'tpl-large-arch',
+    title: 'Large Architecture Stress (160 nodes)',
+    description: 'High-density platform topology (160 nodes + 180 links) for testing viewport culling & LOD.',
+    category: 'Architecture',
+    renderStyle: 'crisp',
+    buildElements: () => {
+      const elements: CanvasElement[] = [];
+      const tiers = [
+        { name: 'Edge & CDN', type: 'client' as const, stroke: '#38bdf8', fill: 'rgba(56, 189, 248, 0.14)' },
+        { name: 'API Gateways', type: 'server' as const, stroke: '#818cf8', fill: 'rgba(129, 140, 248, 0.14)' },
+        { name: 'Domain Services', type: 'rounded-rect' as const, stroke: '#34d399', fill: 'rgba(52, 211, 153, 0.14)' },
+        { name: 'Workers & Queues', type: 'queue' as const, stroke: '#fbbf24', fill: 'rgba(251, 191, 36, 0.14)' },
+        { name: 'Data Stores', type: 'database' as const, stroke: '#2dd4bf', fill: 'rgba(45, 212, 191, 0.14)' },
+        { name: 'Observability', type: 'hexagon' as const, stroke: '#f472b6', fill: 'rgba(244, 114, 182, 0.14)' },
+        { name: 'ML Pipelines', type: 'rect' as const, stroke: '#c084fc', fill: 'rgba(192, 132, 252, 0.14)' },
+        { name: 'Audit & Archive', type: 'cylinder' as const, stroke: '#94a3b8', fill: 'rgba(148, 163, 184, 0.14)' },
+      ];
+      const cols = 16;
+      const rows = 10; // 160 nodes
+      const colGap = 240;
+      const rowGap = 150;
+      const nodeIds: string[][] = [];
+
+      for (let r = 0; r < rows; r++) {
+        const tier = tiers[r % tiers.length];
+        const rowIds: string[] = [];
+        for (let c = 0; c < cols; c++) {
+          const id = `stress-n-${r}-${c}`;
+          rowIds.push(id);
+          elements.push(
+            baseEl({
+              id,
+              type: tier.type,
+              x: c * colGap,
+              y: r * rowGap,
+              width: 170,
+              height: 78,
+              text: `${tier.name.split(' ')[0]} ${r + 1}.${c + 1}`,
+              subtext: `node-${r}-${c} · v2`,
+              borderRadius: tier.type === 'rounded-rect' ? 12 : undefined,
+              strokeColor: tier.stroke,
+              fillColor: tier.fill,
+              seed: (r * 31 + c * 17 + 7) * 13,
+            }),
+          );
+        }
+        nodeIds.push(rowIds);
+      }
+
+      // 180 connectors: 144 vertical links + 36 horizontal cross-links
+      let connCount = 0;
+      for (let r = 0; r < rows - 1; r++) {
+        for (let c = 0; c < cols; c++) {
+          elements.push(
+            baseEl({
+              id: `stress-c-${connCount++}`,
+              type: 'connector',
+              x: c * colGap + 85,
+              y: r * rowGap + 78,
+              width: 2,
+              height: rowGap - 78,
+              text: '',
+              fillColor: 'transparent',
+              fillStyle: 'none',
+              strokeColor: r % 2 === 0 ? '#64748b' : '#818cf8',
+              strokeWidth: 1.5,
+              routing: 'straight',
+              endArrow: 'arrow',
+              startBinding: { elementId: nodeIds[r][c], port: 'bottom' },
+              endBinding: { elementId: nodeIds[r + 1][c], port: 'top' },
+              seed: connCount + 500,
+            }),
+          );
+        }
+      }
+
+      for (let r = 0; r < rows && connCount < 180; r++) {
+        for (let c = 0; c < cols - 1 && connCount < 180; c += 4) {
+          elements.push(
+            baseEl({
+              id: `stress-c-${connCount++}`,
+              type: 'connector',
+              x: c * colGap + 170,
+              y: r * rowGap + 39,
+              width: colGap - 170,
+              height: 2,
+              text: '',
+              fillColor: 'transparent',
+              fillStyle: 'none',
+              strokeColor: '#34d399',
+              strokeDash: 'dashed',
+              strokeWidth: 1.5,
+              routing: 'straight',
+              endArrow: 'arrow',
+              startBinding: { elementId: nodeIds[r][c], port: 'right' },
+              endBinding: { elementId: nodeIds[r][c + 1], port: 'left' },
+              seed: connCount + 900,
+            }),
+          );
+        }
+      }
+
+      return elements;
+    },
+  },
+  {
     id: 'tpl-system-arch',
     title: 'System Architecture',
     description: 'Edge CDN, load balancer, API & worker tier, database and cache.',

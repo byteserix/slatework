@@ -156,11 +156,22 @@ export interface AiSettings {
   model: string;
 }
 
+export type CollabConnectionStatus =
+  | 'disconnected'
+  | 'offline'
+  | 'connecting'
+  | 'reconnecting'
+  | 'synced';
+
 export interface RemotePeer {
   id: string;
   name: string;
   color: string;
   cursor?: { x: number; y: number };
   canvasId?: string;
+  noteId?: string;
+  view?: WorkspaceView;
+  selectedIds?: string[];
+  status?: 'active' | 'idle';
   lastSeen: number;
 }

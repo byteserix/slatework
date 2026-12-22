@@ -19,12 +19,38 @@ import {
 } from '../data/starterVault';
 import { CANVAS_TEMPLATES, NOTE_TEMPLATES } from '../data/canvasTemplates';
 import { computeAutoLayout, LayoutDirection } from '../utils/autoLayout';
-import { extractTags } from '../utils/links';
+import { computeConnectorEndpoints } from '../utils/geometry';
+import { extractTags, rewriteNoteReferences } from '../utils/links';
+import { clearRecoveryCheckpoint, RecoveryCheckpoint } from '../utils/persistence';
+
+export type CanvasSettingsPatch = Partial<
+  Pick<
+    CanvasDocument,
+    'background' | 'gridType' | 'gridSize' | 'snapToGrid' | 'defaultRenderStyle' | 'title'
+  >
+>;
+
+export interface HistoryEntry<T> {
+  snapshot: T;
+  label: string;
+  timestamp: number;
+  settings?: CanvasSettingsPatch;
+}
 
 export interface HistoryStack {
-  past: CanvasElement[][];
-  future: CanvasElement[][];
+  past: HistoryEntry<CanvasElement[]>[];
+  future: HistoryEntry<CanvasElement[]>[];
 }
+
+export interface NoteHistoryStack {
+  past: HistoryEntry<string>[];
+  future: HistoryEntry<string>[];
+}
+
+export type SaveStatus = 'saved' | 'saving' | 'dirty' | 'error';
+
+const MAX_HISTORY_ENTRIES = 60;
+const NOTE_UNDO_COALESCE_MS = 1400;
 
 export interface WorkspaceState {
   theme: 'dark' | 'light';
@@ -40,12 +66,18 @@ export interface WorkspaceState {
   canvases: CanvasDocument[];
   folders: VaultFolder[];
   history: Record<string, HistoryStack>;
+  noteHistory: Record<string, NoteHistoryStack>;
   clipboard: CanvasElement[];
   activeTagFilter: string | null;
   searchQuery: string;
   toast: string | null;
   snapshots: WorkspaceSnapshot[];
   aiSettings: AiSettings;
+  saveStatus: SaveStatus;
+  lastSavedAt: number | null;
+  pendingRecovery: RecoveryCheckpoint | null;
+  exportModalOpen: boolean;
+  shortcutsModalOpen: boolean;
 
   // View & UI actions
   setTheme: (theme: 'dark' | 'light') => void;
@@ -60,6 +92,12 @@ export interface WorkspaceState {
   setActiveTagFilter: (tag: string | null) => void;
   setSearchQuery: (q: string) => void;
   showToast: (msg: string | null) => void;
+  setSaveStatus: (status: SaveStatus, savedAt?: number) => void;
+  setPendingRecovery: (checkpoint: RecoveryCheckpoint | null) => void;
+  restorePendingRecovery: () => void;
+  dismissPendingRecovery: () => void;
+  setExportModalOpen: (open: boolean) => void;
+  setShortcutsModalOpen: (open: boolean) => void;
 
   // Canvas Element CRUD
   addElement: (
@@ -70,22 +108,20 @@ export interface WorkspaceState {
   updateElements: (
     updates: Array<{ id: string; patch: Partial<CanvasElement> }>,
     recordHistory?: boolean,
+    label?: string,
   ) => void;
   deleteElements: (ids: string[]) => void;
   duplicateSelected: () => void;
   copySelected: () => void;
   pasteClipboard: () => void;
-  undo: () => void;
-  redo: () => void;
+  undo: (target?: 'canvas' | 'note' | 'auto') => void;
+  redo: (target?: 'canvas' | 'note' | 'auto') => void;
+  undoCanvas: () => void;
+  redoCanvas: () => void;
+  undoNote: () => void;
+  redoNote: () => void;
   setViewport: (viewport: Partial<CanvasViewportState>, canvasId?: string) => void;
-  updateCanvasSettings: (
-    patch: Partial<
-      Pick<
-        CanvasDocument,
-        'background' | 'gridType' | 'gridSize' | 'snapToGrid' | 'defaultRenderStyle' | 'title'
-      >
-    >,
-  ) => void;
+  updateCanvasSettings: (patch: CanvasSettingsPatch, recordHistory?: boolean) => void;
 
   // Arrange & Layer actions
   bringToFront: (ids: string[]) => void;
@@ -103,7 +139,7 @@ export interface WorkspaceState {
 
   // Vault CRUD
   createNote: (title: string, folderId?: string | null, initialContent?: string) => NoteDocument;
-  updateNoteContent: (id: string, content: string) => void;
+  updateNoteContent: (id: string, content: string, recordHistory?: boolean, label?: string) => void;
   renameNote: (id: string, title: string) => void;
   deleteNote: (id: string) => void;
   createCanvas: (
@@ -147,17 +183,120 @@ const cloneElements = (els: CanvasElement[]): CanvasElement[] =>
 const uid = (prefix: string) =>
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
+function extractCanvasSettings(canvas: CanvasDocument): CanvasSettingsPatch {
+  return {
+    background: canvas.background,
+    gridType: canvas.gridType,
+    gridSize: canvas.gridSize,
+    snapToGrid: canvas.snapToGrid,
+    defaultRenderStyle: canvas.defaultRenderStyle,
+    title: canvas.title,
+  };
+}
+
 function pushHistory(
   history: Record<string, HistoryStack>,
   canvasId: string,
   prevElements: CanvasElement[],
+  label = 'Edit canvas',
+  settings?: CanvasSettingsPatch,
 ): Record<string, HistoryStack> {
   const existing = history[canvasId] || { past: [], future: [] };
-  const nextPast = [...existing.past, cloneElements(prevElements)].slice(-50);
+  const entry: HistoryEntry<CanvasElement[]> = {
+    snapshot: cloneElements(prevElements),
+    label,
+    timestamp: Date.now(),
+    ...(settings ? { settings } : {}),
+  };
+  const nextPast = [...existing.past, entry].slice(-MAX_HISTORY_ENTRIES);
   return {
     ...history,
     [canvasId]: { past: nextPast, future: [] },
   };
+}
+
+function pushNoteHistory(
+  noteHistory: Record<string, NoteHistoryStack>,
+  noteId: string,
+  prevContent: string,
+  label = 'Edit note',
+  coalesce = true,
+): Record<string, NoteHistoryStack> {
+  const now = Date.now();
+  const existing = noteHistory[noteId] || { past: [], future: [] };
+  const last = existing.past[existing.past.length - 1];
+  if (
+    coalesce &&
+    last &&
+    last.label === label &&
+    now - last.timestamp < NOTE_UNDO_COALESCE_MS
+  ) {
+    // Keep the snapshot from the start of the burst, refresh timestamp, clear future
+    const nextPast = existing.past.slice(0, -1).concat({
+      ...last,
+      timestamp: now,
+    });
+    return {
+      ...noteHistory,
+      [noteId]: { past: nextPast, future: [] },
+    };
+  }
+  const entry: HistoryEntry<string> = {
+    snapshot: prevContent,
+    label,
+    timestamp: now,
+  };
+  return {
+    ...noteHistory,
+    [noteId]: {
+      past: [...existing.past, entry].slice(-MAX_HISTORY_ENTRIES),
+      future: [],
+    },
+  };
+}
+
+export function resolveHistoryTarget(
+  state: Pick<WorkspaceState, 'activeView'>,
+  target: 'canvas' | 'note' | 'auto' = 'auto',
+): 'canvas' | 'note' {
+  if (target === 'canvas' || target === 'note') return target;
+  return state.activeView === 'markdown' ? 'note' : 'canvas';
+}
+
+export function selectCanUndo(state: WorkspaceState, target: 'canvas' | 'note' | 'auto' = 'auto'): boolean {
+  const kind = resolveHistoryTarget(state, target);
+  if (kind === 'note') {
+    const stack = state.noteHistory[state.activeNoteId];
+    return Boolean(stack && stack.past.length > 0);
+  }
+  const stack = state.history[state.activeCanvasId];
+  return Boolean(stack && stack.past.length > 0);
+}
+
+export function selectCanRedo(state: WorkspaceState, target: 'canvas' | 'note' | 'auto' = 'auto'): boolean {
+  const kind = resolveHistoryTarget(state, target);
+  if (kind === 'note') {
+    const stack = state.noteHistory[state.activeNoteId];
+    return Boolean(stack && stack.future.length > 0);
+  }
+  const stack = state.history[state.activeCanvasId];
+  return Boolean(stack && stack.future.length > 0);
+}
+
+export function selectUndoLabel(state: WorkspaceState, target: 'canvas' | 'note' | 'auto' = 'auto'): string | null {
+  const kind = resolveHistoryTarget(state, target);
+  const stack =
+    kind === 'note' ? state.noteHistory[state.activeNoteId] : state.history[state.activeCanvasId];
+  if (!stack || stack.past.length === 0) return null;
+  return stack.past[stack.past.length - 1].label;
+}
+
+export function selectRedoLabel(state: WorkspaceState, target: 'canvas' | 'note' | 'auto' = 'auto'): string | null {
+  const kind = resolveHistoryTarget(state, target);
+  const stack =
+    kind === 'note' ? state.noteHistory[state.activeNoteId] : state.history[state.activeCanvasId];
+  if (!stack || stack.future.length === 0) return null;
+  return stack.future[0].label;
 }
 
 export const useWorkspaceStore = create<WorkspaceState>()(
@@ -176,6 +315,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       canvases: STARTER_CANVASES,
       folders: STARTER_FOLDERS,
       history: {},
+      noteHistory: {},
       clipboard: [],
       activeTagFilter: null,
       searchQuery: '',
@@ -186,6 +326,11 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         apiKey: '',
         model: 'gemini-2.5-flash',
       },
+      saveStatus: 'saved',
+      lastSavedAt: Date.now(),
+      pendingRecovery: null,
+      exportModalOpen: false,
+      shortcutsModalOpen: false,
 
       setTheme: (theme) => set({ theme }),
       setActiveView: (activeView) => set({ activeView }),
@@ -223,6 +368,38 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       setActiveTagFilter: (activeTagFilter) => set({ activeTagFilter }),
       setSearchQuery: (searchQuery) => set({ searchQuery }),
       showToast: (toast) => set({ toast }),
+      setSaveStatus: (saveStatus, savedAt) =>
+        set((state) => ({
+          saveStatus,
+          lastSavedAt: savedAt ?? state.lastSavedAt,
+        })),
+      setPendingRecovery: (pendingRecovery) => set({ pendingRecovery }),
+      restorePendingRecovery: () => {
+        const pending = get().pendingRecovery;
+        if (!pending) return;
+        const { workspace } = pending;
+        set({
+          folders: workspace.folders,
+          notes: workspace.notes,
+          canvases: workspace.canvases,
+          activeCanvasId: workspace.activeCanvasId || workspace.canvases[0]?.id || '',
+          activeNoteId: workspace.activeNoteId || workspace.notes[0]?.id || '',
+          pendingRecovery: null,
+          saveStatus: 'saved',
+          lastSavedAt: Date.now(),
+          selectedIds: [],
+          history: {},
+          noteHistory: {},
+          toast: 'Recovered unsaved session changes',
+        });
+        clearRecoveryCheckpoint();
+      },
+      dismissPendingRecovery: () => {
+        clearRecoveryCheckpoint();
+        set({ pendingRecovery: null });
+      },
+      setExportModalOpen: (exportModalOpen) => set({ exportModalOpen }),
+      setShortcutsModalOpen: (shortcutsModalOpen) => set({ shortcutsModalOpen }),
 
       addElement: (el, recordHistory = true, selectAfterAdd = true) =>
         set((state) => {
@@ -230,7 +407,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (idx === -1) return state;
           const canvas = state.canvases[idx];
           const nextHistory = recordHistory
-            ? pushHistory(state.history, canvas.id, canvas.elements)
+            ? pushHistory(state.history, canvas.id, canvas.elements, `Add ${el.type}`)
             : state.history;
           const updatedCanvas: CanvasDocument = {
             ...canvas,
@@ -242,11 +419,12 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             canvases,
             history: nextHistory,
+            saveStatus: 'dirty',
             selectedIds: selectAfterAdd ? [el.id] : state.selectedIds,
           };
         }),
 
-      updateElements: (updates, recordHistory = true) =>
+      updateElements: (updates, recordHistory = true, label = 'Update elements') =>
         set((state) => {
           if (updates.length === 0) return state;
           const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
@@ -254,7 +432,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const canvas = state.canvases[idx];
           const patchMap = new Map(updates.map((u) => [u.id, u.patch]));
           const nextHistory = recordHistory
-            ? pushHistory(state.history, canvas.id, canvas.elements)
+            ? pushHistory(state.history, canvas.id, canvas.elements, label)
             : state.history;
 
           const nextElements = canvas.elements.map((el) => {
@@ -268,7 +446,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             elements: nextElements,
             updatedAt: Date.now(),
           };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       deleteElements: (ids) =>
@@ -278,11 +456,36 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (idx === -1) return state;
           const canvas = state.canvases[idx];
           const idSet = new Set(ids);
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
-          const nextElements = canvas.elements.filter((el) => {
-            if (idSet.has(el.id)) return false;
-            return true;
-          });
+          const nextHistory = pushHistory(
+            state.history,
+            canvas.id,
+            canvas.elements,
+            `Delete ${ids.length} item${ids.length === 1 ? '' : 's'}`,
+          );
+
+          // Pin dangling connector endpoints before removing target shapes so arrows stay in place
+          const nextElements = canvas.elements
+            .filter((el) => !idSet.has(el.id))
+            .map((el) => {
+              if (el.type !== 'connector') return el;
+              const startDeleted = Boolean(el.startBinding?.elementId && idSet.has(el.startBinding.elementId));
+              const endDeleted = Boolean(el.endBinding?.elementId && idSet.has(el.endBinding.elementId));
+              if (!startDeleted && !endDeleted) return el;
+              const { start, end } = computeConnectorEndpoints(el, canvas.elements);
+              const nextStart = startDeleted ? start : el.startPoint ?? start;
+              const nextEnd = endDeleted ? end : el.endPoint ?? end;
+              return {
+                ...el,
+                startBinding: startDeleted ? null : el.startBinding,
+                endBinding: endDeleted ? null : el.endBinding,
+                startPoint: nextStart,
+                endPoint: nextEnd,
+                x: Math.min(nextStart.x, nextEnd.x),
+                y: Math.min(nextStart.y, nextEnd.y),
+                width: Math.max(2, Math.abs(nextEnd.x - nextStart.x)),
+                height: Math.max(2, Math.abs(nextEnd.y - nextStart.y)),
+              };
+            });
 
           const canvases = [...state.canvases];
           canvases[idx] = {
@@ -293,6 +496,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             canvases,
             history: nextHistory,
+            saveStatus: 'dirty',
             selectedIds: state.selectedIds.filter((id) => !idSet.has(id)),
           };
         }),
@@ -318,7 +522,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const idx = s.canvases.findIndex((c) => c.id === s.activeCanvasId);
           if (idx === -1) return s;
           const cur = s.canvases[idx];
-          const nextHistory = pushHistory(s.history, cur.id, cur.elements);
+          const nextHistory = pushHistory(s.history, cur.id, cur.elements, `Duplicate ${clones.length} item${clones.length === 1 ? '' : 's'}`);
           const canvases = [...s.canvases];
           canvases[idx] = {
             ...cur,
@@ -328,6 +532,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             canvases,
             history: nextHistory,
+            saveStatus: 'dirty',
             selectedIds: clones.map((c) => c.id),
           };
         });
@@ -359,7 +564,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             startBinding: null,
             endBinding: null,
           }));
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, `Paste ${pasted.length} item${pasted.length === 1 ? '' : 's'}`);
           const canvases = [...state.canvases];
           canvases[idx] = {
             ...canvas,
@@ -369,11 +574,24 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             canvases,
             history: nextHistory,
+            saveStatus: 'dirty',
             selectedIds: pasted.map((p) => p.id),
           };
         }),
 
-      undo: () =>
+      undo: (target = 'auto') => {
+        const kind = resolveHistoryTarget(get(), target);
+        if (kind === 'note') get().undoNote();
+        else get().undoCanvas();
+      },
+
+      redo: (target = 'auto') => {
+        const kind = resolveHistoryTarget(get(), target);
+        if (kind === 'note') get().redoNote();
+        else get().redoCanvas();
+      },
+
+      undoCanvas: () =>
         set((state) => {
           const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
           if (idx === -1) return state;
@@ -382,18 +600,23 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (!stack || stack.past.length === 0) return state;
           const previous = stack.past[stack.past.length - 1];
           const nextPast = stack.past.slice(0, -1);
-          const nextFuture = [cloneElements(canvas.elements), ...stack.future].slice(
-            0,
-            50,
-          );
+          const futureEntry: HistoryEntry<CanvasElement[]> = {
+            snapshot: cloneElements(canvas.elements),
+            label: previous.label,
+            timestamp: Date.now(),
+            ...(previous.settings ? { settings: extractCanvasSettings(canvas) } : {}),
+          };
+          const nextFuture = [futureEntry, ...stack.future].slice(0, MAX_HISTORY_ENTRIES);
           const canvases = [...state.canvases];
           canvases[idx] = {
             ...canvas,
-            elements: cloneElements(previous),
+            ...(previous.settings ? previous.settings : {}),
+            elements: cloneElements(previous.snapshot),
             updatedAt: Date.now(),
           };
           return {
             canvases,
+            saveStatus: 'dirty',
             selectedIds: [],
             history: {
               ...state.history,
@@ -402,7 +625,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           };
         }),
 
-      redo: () =>
+      redoCanvas: () =>
         set((state) => {
           const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
           if (idx === -1) return state;
@@ -411,21 +634,93 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (!stack || stack.future.length === 0) return state;
           const next = stack.future[0];
           const nextFuture = stack.future.slice(1);
-          const nextPast = [...stack.past, cloneElements(canvas.elements)].slice(
-            -50,
-          );
+          const pastEntry: HistoryEntry<CanvasElement[]> = {
+            snapshot: cloneElements(canvas.elements),
+            label: next.label,
+            timestamp: Date.now(),
+            ...(next.settings ? { settings: extractCanvasSettings(canvas) } : {}),
+          };
+          const nextPast = [...stack.past, pastEntry].slice(-MAX_HISTORY_ENTRIES);
           const canvases = [...state.canvases];
           canvases[idx] = {
             ...canvas,
-            elements: cloneElements(next),
+            ...(next.settings ? next.settings : {}),
+            elements: cloneElements(next.snapshot),
             updatedAt: Date.now(),
           };
           return {
             canvases,
+            saveStatus: 'dirty',
             selectedIds: [],
             history: {
               ...state.history,
               [canvas.id]: { past: nextPast, future: nextFuture },
+            },
+          };
+        }),
+
+      undoNote: () =>
+        set((state) => {
+          const noteId = state.activeNoteId;
+          const note = state.notes.find((n) => n.id === noteId);
+          const stack = state.noteHistory[noteId];
+          if (!note || !stack || stack.past.length === 0) return state;
+          const prev = stack.past[stack.past.length - 1];
+          const nextPast = stack.past.slice(0, -1);
+          const futureEntry: HistoryEntry<string> = {
+            snapshot: note.content,
+            label: prev.label,
+            timestamp: Date.now(),
+          };
+          const nextFuture = [futureEntry, ...stack.future].slice(0, MAX_HISTORY_ENTRIES);
+          return {
+            notes: state.notes.map((n) =>
+              n.id === noteId
+                ? {
+                    ...n,
+                    content: prev.snapshot,
+                    tags: extractTags(prev.snapshot),
+                    updatedAt: Date.now(),
+                  }
+                : n,
+            ),
+            saveStatus: 'dirty',
+            noteHistory: {
+              ...state.noteHistory,
+              [noteId]: { past: nextPast, future: nextFuture },
+            },
+          };
+        }),
+
+      redoNote: () =>
+        set((state) => {
+          const noteId = state.activeNoteId;
+          const note = state.notes.find((n) => n.id === noteId);
+          const stack = state.noteHistory[noteId];
+          if (!note || !stack || stack.future.length === 0) return state;
+          const next = stack.future[0];
+          const nextFuture = stack.future.slice(1);
+          const pastEntry: HistoryEntry<string> = {
+            snapshot: note.content,
+            label: next.label,
+            timestamp: Date.now(),
+          };
+          const nextPast = [...stack.past, pastEntry].slice(-MAX_HISTORY_ENTRIES);
+          return {
+            notes: state.notes.map((n) =>
+              n.id === noteId
+                ? {
+                    ...n,
+                    content: next.snapshot,
+                    tags: extractTags(next.snapshot),
+                    updatedAt: Date.now(),
+                  }
+                : n,
+            ),
+            saveStatus: 'dirty',
+            noteHistory: {
+              ...state.noteHistory,
+              [noteId]: { past: nextPast, future: nextFuture },
             },
           };
         }),
@@ -444,17 +739,27 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return { canvases };
         }),
 
-      updateCanvasSettings: (patch) =>
+      updateCanvasSettings: (patch, recordHistory = true) =>
         set((state) => {
           const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
           if (idx === -1) return state;
+          const canvas = state.canvases[idx];
+          const nextHistory = recordHistory
+            ? pushHistory(
+                state.history,
+                canvas.id,
+                canvas.elements,
+                'Canvas settings',
+                extractCanvasSettings(canvas),
+              )
+            : state.history;
           const canvases = [...state.canvases];
           canvases[idx] = {
-            ...canvases[idx],
+            ...canvas,
             ...patch,
             updatedAt: Date.now(),
           };
-          return { canvases };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       bringToFront: (ids) =>
@@ -465,10 +770,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const setIds = new Set(ids);
           const rest = canvas.elements.filter((e) => !setIds.has(e.id));
           const moved = canvas.elements.filter((e) => setIds.has(e.id));
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Bring to front');
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: [...rest, ...moved], updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       sendToBack: (ids) =>
@@ -479,10 +784,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const setIds = new Set(ids);
           const rest = canvas.elements.filter((e) => !setIds.has(e.id));
           const moved = canvas.elements.filter((e) => setIds.has(e.id));
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Send to back');
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: [...moved, ...rest], updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       bringForward: (ids) =>
@@ -499,10 +804,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
               arr[i + 1] = tmp;
             }
           }
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Bring forward');
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: arr, updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       sendBackward: (ids) =>
@@ -519,10 +824,10 @@ export const useWorkspaceStore = create<WorkspaceState>()(
               arr[i - 1] = tmp;
             }
           }
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Send backward');
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: arr, updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       alignSelected: (dir) =>
@@ -541,7 +846,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const midX = (minX + maxX) / 2;
           const midY = (minY + maxY) / 2;
 
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, `Align ${dir}`);
           const nextElements = canvas.elements.map((el) => {
             if (!setIds.has(el.id) || el.locked) return el;
             switch (dir) {
@@ -561,7 +866,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           });
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       distributeSelected: (axis) =>
@@ -598,14 +903,14 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             }
           }
 
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, `Distribute ${axis}`);
           const nextElements = canvas.elements.map((el) => {
             const patch = posMap.get(el.id);
             return patch && !el.locked ? { ...el, ...patch } : el;
           });
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       groupSelected: () =>
@@ -615,13 +920,13 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const canvas = state.canvases[idx];
           const setIds = new Set(state.selectedIds);
           const groupId = uid('grp');
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Group items');
           const nextElements = canvas.elements.map((el) =>
             setIds.has(el.id) ? { ...el, groupId } : el,
           );
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases, history: nextHistory, toast: 'Items grouped' };
+          return { canvases, history: nextHistory, saveStatus: 'dirty', toast: 'Items grouped' };
         }),
 
       ungroupSelected: () =>
@@ -630,13 +935,13 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (idx === -1 || state.selectedIds.length === 0) return state;
           const canvas = state.canvases[idx];
           const setIds = new Set(state.selectedIds);
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, 'Ungroup items');
           const nextElements = canvas.elements.map((el) =>
             setIds.has(el.id) ? { ...el, groupId: null } : el,
           );
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases, history: nextHistory, toast: 'Group ungrouped' };
+          return { canvases, history: nextHistory, saveStatus: 'dirty', toast: 'Group ungrouped' };
         }),
 
       toggleLockSelected: () =>
@@ -647,13 +952,18 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const setIds = new Set(state.selectedIds);
           const selected = canvas.elements.filter((e) => setIds.has(e.id));
           const allLocked = selected.every((e) => e.locked);
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(
+            state.history,
+            canvas.id,
+            canvas.elements,
+            allLocked ? 'Unlock items' : 'Lock items',
+          );
           const nextElements = canvas.elements.map((el) =>
             setIds.has(el.id) ? { ...el, locked: !allLocked } : el,
           );
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases, history: nextHistory };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       toggleHideElement: (id) =>
@@ -661,12 +971,20 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const idx = state.canvases.findIndex((c) => c.id === state.activeCanvasId);
           if (idx === -1) return state;
           const canvas = state.canvases[idx];
+          const target = canvas.elements.find((e) => e.id === id);
+          if (!target) return state;
+          const nextHistory = pushHistory(
+            state.history,
+            canvas.id,
+            canvas.elements,
+            target.hidden ? 'Show element' : 'Hide element',
+          );
           const nextElements = canvas.elements.map((el) =>
             el.id === id ? { ...el, hidden: !el.hidden } : el,
           );
           const canvases = [...state.canvases];
           canvases[idx] = { ...canvas, elements: nextElements, updatedAt: Date.now() };
-          return { canvases };
+          return { canvases, history: nextHistory, saveStatus: 'dirty' };
         }),
 
       createNote: (title, folderId = null, initialContent) => {
@@ -688,23 +1006,46 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         return note;
       },
 
-      updateNoteContent: (id, content) =>
-        set((state) => ({
-          notes: state.notes.map((n) =>
-            n.id === id
-              ? { ...n, content, tags: extractTags(content), updatedAt: Date.now() }
-              : n,
-          ),
-        })),
+      updateNoteContent: (id, content, recordHistory = true, label = 'Edit note') =>
+        set((state) => {
+          const target = state.notes.find((n) => n.id === id);
+          if (!target || target.content === content) return state;
+          const nextNoteHistory = recordHistory
+            ? pushNoteHistory(state.noteHistory, id, target.content, label, label === 'Edit note')
+            : state.noteHistory;
+          return {
+            notes: state.notes.map((n) =>
+              n.id === id
+                ? { ...n, content, tags: extractTags(content), updatedAt: Date.now() }
+                : n,
+            ),
+            noteHistory: nextNoteHistory,
+            saveStatus: 'dirty',
+          };
+        }),
 
       renameNote: (id, title) =>
         set((state) => {
           const clean = title.trim();
           if (!clean) return state;
+          const existing = state.notes.find((n) => n.id === id);
+          if (!existing) return state;
+          const oldTitle = existing.title;
+          const renamedNotes = state.notes.map((n) =>
+            n.id === id ? { ...n, title: clean, updatedAt: Date.now() } : n,
+          );
+          const { notes: rewritten, updatedLinks } = rewriteNoteReferences(
+            renamedNotes,
+            oldTitle,
+            clean,
+          );
           return {
-            notes: state.notes.map((n) =>
-              n.id === id ? { ...n, title: clean, updatedAt: Date.now() } : n,
-            ),
+            notes: rewritten,
+            saveStatus: 'dirty',
+            toast:
+              updatedLinks > 0
+                ? `Renamed note & updated ${updatedLinks} backlink${updatedLinks === 1 ? '' : 's'}`
+                : state.toast,
           };
         }),
 
@@ -905,7 +1246,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             const idx = state.canvases.findIndex((c) => c.id === snap.targetId);
             if (idx === -1) return state;
             const cur = state.canvases[idx];
-            const nextHistory = pushHistory(state.history, cur.id, cur.elements);
+            const nextHistory = pushHistory(state.history, cur.id, cur.elements, 'Restore snapshot');
             const canvases = [...state.canvases];
             canvases[idx] = {
               ...cur,
@@ -915,15 +1256,23 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             return {
               canvases,
               history: nextHistory,
+              saveStatus: 'dirty',
               activeCanvasId: cur.id,
               selectedIds: [],
               toast: `Restored "${snap.label}"`,
             };
           }
           if (snap.targetType === 'note' && typeof snap.data === 'string') {
-            const exists = state.notes.some((n) => n.id === snap.targetId);
-            if (!exists) return state;
+            const existing = state.notes.find((n) => n.id === snap.targetId);
+            if (!existing) return state;
             const restoredContent = snap.data;
+            const nextNoteHistory = pushNoteHistory(
+              state.noteHistory,
+              snap.targetId,
+              existing.content,
+              'Restore snapshot',
+              false,
+            );
             return {
               notes: state.notes.map((n) =>
                 n.id === snap.targetId
@@ -935,6 +1284,8 @@ export const useWorkspaceStore = create<WorkspaceState>()(
                     }
                   : n,
               ),
+              noteHistory: nextNoteHistory,
+              saveStatus: 'dirty',
               activeNoteId: snap.targetId,
               toast: `Restored "${snap.label}"`,
             };
@@ -958,7 +1309,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           if (idx === -1) return state;
           const cur = state.canvases[idx];
           const nextHistory = recordHistory
-            ? pushHistory(state.history, cur.id, cur.elements)
+            ? pushHistory(state.history, cur.id, cur.elements, 'Replace diagram')
             : state.history;
           const canvases = [...state.canvases];
           canvases[idx] = {
@@ -966,7 +1317,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
             elements: cloneElements(elements),
             updatedAt: Date.now(),
           };
-          return { canvases, history: nextHistory, selectedIds: [] };
+          return { canvases, history: nextHistory, saveStatus: 'dirty', selectedIds: [] };
         }),
 
       applyAutoLayout: (direction, onlySelected = false) =>
@@ -981,7 +1332,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           const patches = computeAutoLayout(canvas.elements, direction, targetIds);
           if (patches.length === 0) return state;
           const patchMap = new Map(patches.map((p) => [p.id, p.patch]));
-          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements);
+          const nextHistory = pushHistory(state.history, canvas.id, canvas.elements, `Auto-layout (${direction})`);
           const nextElements = canvas.elements.map((el) => {
             const p = patchMap.get(el.id);
             return p ? { ...el, ...p } : el;
@@ -995,6 +1346,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
           return {
             canvases,
             history: nextHistory,
+            saveStatus: 'dirty',
             toast: `Auto-layout applied (${direction})`,
           };
         }),
