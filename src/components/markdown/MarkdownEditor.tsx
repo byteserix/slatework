@@ -41,6 +41,9 @@ import {
   extractTags,
   extractWikiLinks,
   getBacklinksForNote,
+  getOutgoingLinksForNote,
+  getUnlinkedMentionsForNote,
+  linkUnlinkedMention,
 } from '../../utils/links';
 import { CanvasViewport } from '../canvas/CanvasViewport';
 
@@ -270,6 +273,30 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     if (!note) return [];
     return getBacklinksForNote(note, notes, canvases);
   }, [note, notes, canvases]);
+
+  const unlinkedMentions = useMemo(() => {
+    if (!note) return [];
+    return getUnlinkedMentionsForNote(note, notes);
+  }, [note, notes]);
+
+  const outgoingItems = useMemo(() => {
+    if (!note) return [];
+    return getOutgoingLinksForNote(note, notes, canvases);
+  }, [note, notes, canvases]);
+
+  const [connTab, setConnTab] = useState<'backlinks' | 'mentions' | 'outgoing'>('backlinks');
+  const [connExpanded, setConnExpanded] = useState(false);
+
+  const handleLinkMention = (sourceId: string, lineNumber: number) => {
+    if (!note) return;
+    const source = notes.find((n) => n.id === sourceId);
+    if (!source) return;
+    const updated = linkUnlinkedMention(source.content, note.title, lineNumber);
+    if (updated !== source.content) {
+      updateNoteContent(sourceId, updated, true, `Link [[${note.title}]]`);
+      showToast(`Linked "${note.title}" in ${source.title}`);
+    }
+  };
 
   const autocompleteItems = useMemo<AutocompleteItem[]>(() => {
     if (!autocomplete) return [];
@@ -1551,76 +1578,179 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         )}
       </div>
 
-      {/* Footer: Outgoing Links & Backlinks */}
-      <div className="px-5 py-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-[var(--text-muted)] inline-flex items-center gap-1 mr-1">
-            <ArrowUpRight className="w-3.5 h-3.5 text-[var(--accent)]" />
-            Outgoing ({outgoingWikiLinks.length + outgoingEmbeds.length}):
-          </span>
-          {outgoingWikiLinks.length === 0 && outgoingEmbeds.length === 0 ? (
-            <span className="text-[11px] text-[var(--text-muted)]">None</span>
-          ) : (
-            <>
-              {outgoingWikiLinks.map((title) => (
-                <button
-                  key={`out-wiki-${title}`}
-                  type="button"
-                  onClick={() => handleOpenWikiLink(title)}
-                  className="px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-hover)] text-[11px] hover:underline cursor-pointer"
-                >
-                  [[{title}]]
-                </button>
-              ))}
-              {outgoingEmbeds.map((title) => {
-                const c = canvasMapByTitle.get(title.toLowerCase());
-                const n = noteMapByTitle.get(title.toLowerCase());
-                return (
-                  <button
-                    key={`out-emb-${title}`}
-                    type="button"
-                    onClick={() => {
-                      if (c) onOpenCanvas(c.id);
-                      else if (n) onOpenNote(n.id);
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-[var(--teal-soft)] text-[var(--teal)] text-[11px] hover:underline cursor-pointer"
-                  >
-                    ![[{title}]]
-                  </button>
-                );
-              })}
-            </>
-          )}
+      {/* Connections Panel: Backlinks, Unlinked Mentions & Outgoing/Broken Links */}
+      <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs shrink-0">
+        <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                setConnTab('backlinks');
+                setConnExpanded(true);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                connTab === 'backlinks' && connExpanded
+                  ? 'bg-[var(--teal-soft)] text-[var(--teal)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <Link2 className="w-3.5 h-3.5 text-[var(--teal)]" />
+              Backlinks ({backlinks.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConnTab('mentions');
+                setConnExpanded(true);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                connTab === 'mentions' && connExpanded
+                  ? 'bg-amber-500/15 text-amber-300'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              Unlinked ({unlinkedMentions.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConnTab('outgoing');
+                setConnExpanded(true);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${
+                connTab === 'outgoing' && connExpanded
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-hover)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <ArrowUpRight className="w-3.5 h-3.5 text-[var(--accent)]" />
+              Outgoing ({outgoingItems.length})
+              {outgoingItems.some((o) => !o.exists) && (
+                <span className="h-1.5 w-1.5 rounded-full bg-rose-400" title="Contains unresolved links" />
+              )}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setConnExpanded((v) => !v)}
+            className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] px-2 py-0.5 rounded hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            {connExpanded ? 'Hide' : 'Expand'}
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] font-semibold text-[var(--text-muted)] inline-flex items-center gap-1 mr-1">
-            <Link2 className="w-3.5 h-3.5 text-[var(--teal)]" />
-            Backlinks ({backlinks.length}):
-          </span>
-          {backlinks.length === 0 ? (
-            <span className="text-[11px] text-[var(--text-muted)]">None</span>
-          ) : (
-            backlinks.map((bl) => (
-              <button
-                key={`bl-${bl.sourceType}-${bl.sourceId}`}
-                type="button"
-                onClick={() => {
-                  if (bl.sourceType === 'note') onOpenNote(bl.sourceId);
-                  else onOpenCanvas(bl.sourceId);
-                }}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)] text-[11px] cursor-pointer"
-              >
-                {bl.sourceType === 'note' ? (
-                  <FileText className="w-3 h-3 text-[var(--accent)]" />
-                ) : (
-                  <LayoutDashboard className="w-3 h-3 text-[var(--teal)]" />
-                )}
-                <span>{bl.sourceTitle}</span>
-              </button>
-            ))
-          )}
-        </div>
+        {connExpanded && (
+          <div className="max-h-44 overflow-y-auto border-t border-[var(--border-subtle)] px-4 py-2.5 space-y-1.5 bg-[var(--bg-app)]/40">
+            {connTab === 'backlinks' && (
+              backlinks.length === 0 ? (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  No notes or canvases link to &ldquo;{note.title}&rdquo; yet.
+                </p>
+              ) : (
+                backlinks.map((bl, idx) => (
+                  <button
+                    key={`bl-${bl.sourceType}-${bl.sourceId}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (bl.sourceType === 'note') onOpenNote(bl.sourceId);
+                      else onOpenCanvas(bl.sourceId);
+                    }}
+                    className="w-full text-left flex flex-col gap-0.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5 hover:border-[var(--accent)] transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)] text-[11px]">
+                        {bl.sourceType === 'note' ? (
+                          <FileText className="w-3 h-3 text-[var(--accent)]" />
+                        ) : (
+                          <LayoutDashboard className="w-3 h-3 text-[var(--teal)]" />
+                        )}
+                        {bl.sourceTitle}
+                      </span>
+                      <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                        {bl.linkKind}
+                        {bl.line ? ` · L${bl.line}` : ''}
+                      </span>
+                    </div>
+                    {bl.snippet && (
+                      <p className="text-[10px] text-[var(--text-secondary)] truncate">{bl.snippet}</p>
+                    )}
+                  </button>
+                ))
+              )
+            )}
+
+            {connTab === 'mentions' && (
+              unlinkedMentions.length === 0 ? (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  No unlinked plain-text mentions found for &ldquo;{note.title}&rdquo;.
+                </p>
+              ) : (
+                unlinkedMentions.map((m, idx) => (
+                  <div
+                    key={`um-${m.sourceId}-${m.line}-${idx}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onOpenNote(m.sourceId)}
+                      className="min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]">
+                        <FileText className="w-3 h-3 text-amber-400 shrink-0" />
+                        <span className="truncate">{m.sourceTitle}</span>
+                        <span className="text-[10px] font-mono text-[var(--text-muted)]">L{m.line}</span>
+                      </div>
+                      <p className="text-[10px] text-[var(--text-secondary)] truncate">{m.snippet}</p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleLinkMention(m.sourceId, m.line)}
+                      className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                    >
+                      Link
+                    </button>
+                  </div>
+                ))
+              )
+            )}
+
+            {connTab === 'outgoing' && (
+              outgoingItems.length === 0 ? (
+                <p className="text-[11px] text-[var(--text-muted)]">
+                  No outgoing wikilinks or embeds in this note.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {outgoingItems.map((item, idx) => (
+                    <button
+                      key={`out-${item.kind}-${item.targetTitle}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        if (item.exists && item.targetId) {
+                          if (item.targetType === 'canvas') onOpenCanvas(item.targetId);
+                          else onOpenNote(item.targetId);
+                        } else {
+                          handleOpenWikiLink(item.targetTitle);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] border cursor-pointer ${
+                        item.exists
+                          ? item.kind === 'embed'
+                            ? 'border-[var(--teal)]/30 bg-[var(--teal-soft)] text-[var(--teal)]'
+                            : 'border-[var(--accent)]/30 bg-[var(--accent-soft)] text-[var(--accent-hover)]'
+                          : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                      }`}
+                    >
+                      <span>{item.kind === 'embed' ? `![[${item.targetTitle}]]` : `[[${item.targetTitle}]]`}</span>
+                      {!item.exists && <span className="text-[9px] uppercase font-semibold">Create</span>}
+                    </button>
+                  ))}
+                </div>
+              )
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

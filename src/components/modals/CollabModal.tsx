@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -11,7 +11,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { RemotePeer } from '../../types';
+import { CollabConnectionStatus, RemotePeer } from '../../types';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { encodeShareSnapshot } from '../../utils/collab';
 import {
@@ -28,6 +28,8 @@ interface CollabModalProps {
   peerName: string;
   remotePeers: RemotePeer[];
   rtcStatus: 'disconnected' | 'connecting' | 'connected';
+  collabStatus?: CollabConnectionStatus;
+  queuedUpdates?: number;
   onJoinRoom: (roomId: string, name: string) => void;
   onLeaveRoom: () => void;
   onCreateWebRtcOffer: () => Promise<string>;
@@ -44,6 +46,8 @@ export const CollabModal: React.FC<CollabModalProps> = ({
   peerName,
   remotePeers,
   rtcStatus,
+  collabStatus = 'disconnected',
+  queuedUpdates = 0,
   onJoinRoom,
   onLeaveRoom,
   onCreateWebRtcOffer,
@@ -67,6 +71,15 @@ export const CollabModal: React.FC<CollabModalProps> = ({
   const [answerIn, setAnswerIn] = useState('');
   const [shareUrl, setShareUrl] = useState('');
   const [copiedShare, setCopiedShare] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -122,6 +135,30 @@ export const CollabModal: React.FC<CollabModalProps> = ({
       aria-label="Collaborate and Sync"
     >
       <div className="w-full max-w-2xl rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-[var(--shadow-lg)] overflow-hidden flex flex-col max-h-[85vh]">
+        {collabRoom && (
+          <div className="px-5 py-2 border-b border-[var(--border-subtle)] bg-black/15 flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-2 font-medium">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  collabStatus === 'synced'
+                    ? 'bg-emerald-400'
+                    : collabStatus === 'offline'
+                      ? 'bg-rose-400'
+                      : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              Status: <span className="capitalize">{collabStatus}</span>
+              {queuedUpdates > 0 && (
+                <span className="text-[10px] font-mono text-amber-300">
+                  ({queuedUpdates} queued offline)
+                </span>
+              )}
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)]">
+              {remotePeers.length} peer{remotePeers.length === 1 ? '' : 's'} active
+            </span>
+          </div>
+        )}
         <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Users className="w-4 h-4 text-[var(--teal)]" />
@@ -132,6 +169,7 @@ export const CollabModal: React.FC<CollabModalProps> = ({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close collaborate modal"
             className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
           >
             <X className="w-4 h-4" />

@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useWorkspaceStore } from '../../store/useWorkspaceStore';
 import { GraphEdge, GraphNode } from '../../types';
-import { buildKnowledgeGraph } from '../../utils/links';
+import { buildKnowledgeGraph, filterKnowledgeGraph } from '../../utils/links';
 
 export interface KnowledgeGraphViewProps {
   onOpenNote: (noteId: string) => void;
@@ -78,6 +78,10 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
 
   const [showTags, setShowTags] = useState(true);
   const [showCanvases, setShowCanvases] = useState(true);
+  const [hideOrphans, setHideOrphans] = useState(false);
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [focusDepth, setFocusDepth] = useState<1 | 2>(1);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [searchFilter, setSearchFilter] = useState('');
   const [repulsion, setRepulsion] = useState(4800);
   const [linkDistance, setLinkDistance] = useState(155);
@@ -123,10 +127,47 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
     activeCanvasId,
   };
 
-  const graph = useMemo(
+  const rawGraph = useMemo(
     () => buildKnowledgeGraph(notes, canvases, showTags, showCanvases),
     [notes, canvases, showTags, showCanvases],
   );
+
+  const availableTags = useMemo(() => {
+    const s = new Set<string>();
+    for (const n of notes) {
+      for (const t of n.tags) s.add(t);
+    }
+    return Array.from(s).sort().slice(0, 18);
+  }, [notes]);
+
+  const graph = useMemo(
+    () =>
+      filterKnowledgeGraph(rawGraph, {
+        hideOrphans,
+        includeNotes: true,
+        includeCanvases: showCanvases,
+        includeTags: showTags,
+        selectedTags: selectedTags.length > 0 ? selectedTags : undefined,
+        focusNodeId,
+        focusDepth,
+      }),
+    [rawGraph, hideOrphans, showCanvases, showTags, selectedTags, focusNodeId, focusDepth],
+  );
+
+  const matchedNodes = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    if (!q) return [];
+    return graph.nodes.filter((n) => n.label.toLowerCase().includes(q));
+  }, [graph.nodes, searchFilter]);
+
+  const focusFirstMatch = () => {
+    if (matchedNodes.length === 0) return;
+    const target = simNodesRef.current.find((n) => n.id === matchedNodes[0].id);
+    if (!target) return;
+    cameraRef.current = { x: -target.x, y: -target.y, zoom: 1.25 };
+    alphaRef.current = Math.max(alphaRef.current, 0.12);
+    setFocusNodeId(target.id);
+  };
 
   // Sync graph data into physics simulation while preserving existing coordinates
   useEffect(() => {
@@ -734,6 +775,20 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
             )}
           </div>
 
+          {searchFilter && (
+            <span className="hidden md:inline-flex items-center gap-1 text-[10px] font-mono text-[var(--text-muted)] shrink-0">
+              <span>{matchedNodes.length} match</span>
+              {matchedNodes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={focusFirstMatch}
+                  className="rounded px-1.5 py-0.5 bg-[var(--accent-soft)] text-[var(--accent-hover)] hover:underline cursor-pointer"
+                >
+                  Focus
+                </button>
+              )}
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setFiltersOpen((o) => !o)}
@@ -791,6 +846,96 @@ export const KnowledgeGraphView: React.FC<KnowledgeGraphViewProps> = ({
                 />
                 <span>Show Canvases</span>
               </label>
+              <label className="flex items-center gap-2 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={hideOrphans}
+                  onChange={(e) => setHideOrphans(e.target.checked)}
+                  className="accent-[var(--accent)] rounded cursor-pointer"
+                />
+                <span>Hide Orphan Nodes</span>
+              </label>
+            </div>
+
+            {availableTags.length > 0 && (
+              <div className="border-t border-[var(--border-subtle)] pt-2.5">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                    Filter by Tag
+                  </span>
+                  {selectedTags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTags([])}
+                      className="text-[10px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {availableTags.map((tag) => {
+                    const active = selectedTags.includes(tag);
+                    return (
+                      <button
+                        key={`gf-tag-${tag}`}
+                        type="button"
+                        onClick={() =>
+                          setSelectedTags((prev) =>
+                            prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag],
+                          )
+                        }
+                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-mono border cursor-pointer ${
+                          active
+                            ? 'border-amber-500/60 bg-amber-500/20 text-amber-200'
+                            : 'border-[var(--border)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
+                      >
+                        #{tag}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="border-t border-[var(--border-subtle)] pt-2.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[var(--text-secondary)] font-medium">Neighborhood Focus</span>
+                <div className="flex items-center gap-1">
+                  {([1, 2] as const).map((d) => (
+                    <button
+                      key={`hop-${d}`}
+                      type="button"
+                      onClick={() => setFocusDepth(d)}
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-mono cursor-pointer ${
+                        focusDepth === d
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'bg-[var(--bg-app)] text-[var(--text-muted)]'
+                      }`}
+                    >
+                      {d}-hop
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFocusNodeId(
+                      focusNodeId ? null : activeNoteId ? `note:${activeNoteId}` : null,
+                    )
+                  }
+                  className={`flex-1 rounded-lg border px-2 py-1 text-[10px] font-medium cursor-pointer ${
+                    focusNodeId
+                      ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-200'
+                      : 'border-[var(--border)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {focusNodeId ? 'Clear Focus' : 'Focus Active Note'}
+                </button>
+              </div>
             </div>
 
             <div className="border-t border-[var(--border-subtle)] pt-2.5">

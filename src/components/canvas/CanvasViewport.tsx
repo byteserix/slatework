@@ -42,6 +42,11 @@ import {
   hitTestElement,
   Point,
 } from '../../utils/geometry';
+import {
+  buildSpatialGrid,
+  cullElementsForViewport,
+  hitTestWithSpatialGrid,
+} from '../../utils/spatial';
 import { ShapeRenderer } from './ShapeRenderer';
 
 export interface CanvasViewportProps {
@@ -271,6 +276,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   } | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const lastCursorSentRef = useRef(0);
+  const touchPointersRef = useRef<Map<number, Point>>(new Map());
+  const pinchStateRef = useRef<{ dist: number; mid: Point; vp: CanvasViewportState } | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hoveredPort, setHoveredPort] = useState<{ elementId: string; port: PortSide } | null>(null);
   const [marquee, setMarquee] = useState<{ start: Point; end: Point } | null>(null);
@@ -355,6 +362,25 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       return patch ? { ...el, ...patch } : el;
     });
   }, [canvas, dragOverrides]);
+
+  // Viewport culling & O(1) element map for large diagrams
+  const cullResult = useMemo(
+    () =>
+      cullElementsForViewport(
+        displayElements,
+        vp,
+        containerSize,
+        selectedIds,
+        240,
+      ),
+    [displayElements, vp, containerSize, selectedIds],
+  );
+
+  // Spatial hash grid for fast hit-testing on large canvases (>28 elements)
+  const spatialGrid = useMemo(() => {
+    if (displayElements.length <= 28) return null;
+    return buildSpatialGrid(displayElements, cullResult.elementsById, 380);
+  }, [displayElements, cullResult.elementsById]);
 
   // Fit content helper
   const fitToContent = useCallback(
@@ -566,9 +592,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     setEditingText('');
   }, [editingId, editingText, updateElements]);
 
-  // Find element at world point (reverse z-order, frames prioritized last if nested)
+  // Find element at world point (spatial grid on large diagrams, reverse z-order)
   const findTopElementAt = useCallback(
     (worldPt: Point, excludeConnectors = false): CanvasElement | null => {
+      if (spatialGrid && !excludeConnectors) {
+        const hit = hitTestWithSpatialGrid(
+          spatialGrid,
+          cullResult.elementsById,
+          displayElements,
+          worldPt,
+          16,
+        );
+        if (hit) return hit;
+      }
       const nonFrames: CanvasElement[] = [];
       const frames: CanvasElement[] = [];
       for (let i = displayElements.length - 1; i >= 0; i--) {
@@ -586,7 +622,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       }
       return null;
     },
-    [displayElements],
+    [displayElements, spatialGrid, cullResult.elementsById],
   );
 
   // Find magnetic port near world point
@@ -1571,14 +1607,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     };
   }, [editingId, displayElements, vp]);
 
-  // Minimap bounds & handler
-  const minimapData = useMemo(() => {
+  // Memoized minimap layout independent of pan/zoom so dragging stays O(1)
+  const minimapGeometry = useMemo(() => {
     if (readOnly || compact || !canvas) return null;
     const visible = displayElements.filter((e) => !e.hidden);
     let minX = 0;
     let minY = 0;
     let maxX = 1000;
     let maxY = 650;
+    const rects: Array<{ id: string; x: number; y: number; w: number; h: number; stroke: string; isConnector: boolean; isFrame: boolean }> = [];
     if (visible.length > 0) {
       minX = Infinity;
       minY = Infinity;
@@ -1590,6 +1627,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         minY = Math.min(minY, b.y);
         maxX = Math.max(maxX, b.x + b.width);
         maxY = Math.max(maxY, b.y + b.height);
+        rects.push({
+          id: el.id,
+          x: b.x,
+          y: b.y,
+          w: b.width,
+          h: b.height,
+          stroke: el.strokeColor,
+          isConnector: el.type === 'connector',
+          isFrame: el.type === 'frame',
+        });
       }
       minX -= 80;
       minY -= 80;
@@ -1603,16 +1650,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const scale = Math.min(mapW / worldW, mapH / worldH);
     const ox = (mapW - worldW * scale) / 2 - minX * scale;
     const oy = (mapH - worldH * scale) / 2 - minY * scale;
+    return { mapW, mapH, scale, ox, oy, rects };
+  }, [readOnly, compact, canvas, displayElements]);
 
+  const minimapData = useMemo(() => {
+    if (!minimapGeometry) return null;
+    const { mapW, mapH, scale, ox, oy, rects } = minimapGeometry;
     const viewRect = {
       x: (-vp.x / vp.zoom) * scale + ox,
       y: (-vp.y / vp.zoom) * scale + oy,
       w: (containerSize.width / vp.zoom) * scale,
       h: (containerSize.height / vp.zoom) * scale,
     };
-
-    return { mapW, mapH, scale, ox, oy, viewRect, visible };
-  }, [readOnly, compact, canvas, displayElements, vp, containerSize]);
+    return { mapW, mapH, scale, ox, oy, viewRect, rects };
+  }, [minimapGeometry, vp, containerSize]);
 
   const handleMinimapPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (!minimapData || !canvas) return;
@@ -1704,17 +1755,63 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   return (
     <div
       ref={containerRef}
-      className={`relative w-full h-full overflow-hidden select-none ${cursorClass}`}
-      style={{ backgroundColor: bgStyle }}
+      className={`relative w-full h-full overflow-hidden select-none touch-none ${cursorClass}`}
+      style={{ backgroundColor: bgStyle, touchAction: 'none' }}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       onContextMenu={handleContextMenu}
+      onPointerDownCapture={(e) => {
+        if (e.pointerType !== 'touch') return;
+        touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (touchPointersRef.current.size === 2) {
+          const pts = Array.from(touchPointersRef.current.values());
+          const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+          pinchStateRef.current = { dist: Math.max(10, dist), mid, vp: { ...vp } };
+          interactionRef.current = null;
+        }
+      }}
       onPointerMove={(e) => {
+        if (e.pointerType === 'touch' && touchPointersRef.current.has(e.pointerId)) {
+          touchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (touchPointersRef.current.size === 2 && pinchStateRef.current && canvas) {
+            const pts = Array.from(touchPointersRef.current.values());
+            const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+            const mid = { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+            const base = pinchStateRef.current;
+            const nextZoom = clamp(base.vp.zoom * (dist / base.dist), 0.2, 4);
+            const rect = containerRef.current?.getBoundingClientRect();
+            const originX = mid.x - (rect?.left ?? 0);
+            const originY = mid.y - (rect?.top ?? 0);
+            const worldX = (base.mid.x - (rect?.left ?? 0) - base.vp.x) / base.vp.zoom;
+            const worldY = (base.mid.y - (rect?.top ?? 0) - base.vp.y) / base.vp.zoom;
+            const nextVp = {
+              x: originX - worldX * nextZoom,
+              y: originY - worldY * nextZoom,
+              zoom: nextZoom,
+            };
+            if (readOnly) setLocalVp(nextVp);
+            else setViewport(nextVp, canvas.id);
+            return;
+          }
+        }
         if (!onCursorMove || readOnly || compact) return;
         const now = performance.now();
-        if (now - lastCursorSentRef.current > 70) {
+        if (now - lastCursorSentRef.current > 65) {
           lastCursorSentRef.current = now;
           onCursorMove(clientToWorld(e.clientX, e.clientY));
+        }
+      }}
+      onPointerUp={(e) => {
+        if (e.pointerType === 'touch') {
+          touchPointersRef.current.delete(e.pointerId);
+          if (touchPointersRef.current.size < 2) pinchStateRef.current = null;
+        }
+      }}
+      onPointerCancel={(e) => {
+        if (e.pointerType === 'touch') {
+          touchPointersRef.current.delete(e.pointerId);
+          if (touchPointersRef.current.size < 2) pinchStateRef.current = null;
         }
       }}
     >
@@ -1783,13 +1880,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 activeTool === 'freepath' || activeTool === 'eraser' ? 'none' : undefined,
             }}
           >
-            {displayElements.map((el) => (
+            {cullResult.visibleElements.map((el) => (
               <ShapeRenderer
                 key={el.id}
                 element={el}
                 allElements={displayElements}
+                elementsById={cullResult.elementsById}
                 notes={notes}
                 theme={theme}
+                lowDetail={cullResult.isLowDetail}
                 readOnly={readOnly}
                 isSelected={!readOnly && selectedIds.includes(el.id)}
                 isHovered={!readOnly && hoveredId === el.id}
@@ -1862,8 +1961,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           {!readOnly &&
             activeTool === 'select' &&
             selectedIds.map((id) => {
-              const el = displayElements.find((e) => e.id === id && !e.hidden);
-              if (!el || el.type === 'connector') return null;
+              const el = cullResult.elementsById.get(id);
+              if (!el || el.hidden || el.type === 'connector') return null;
               const rot = el.rotation
                 ? `rotate(${el.rotation}, ${el.x + el.width / 2}, ${el.y + el.height / 2})`
                 : undefined;
@@ -2173,41 +2272,70 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             />
           )}
 
-          {/* Live Remote Collaborator Cursors */}
+          {/* Remote Collaborator Selection Rings & Cursors */}
           {!compact &&
             remotePeers?.map((peer) => {
-              if (!peer.cursor || (peer.canvasId && peer.canvasId !== canvas.id)) return null;
-              return (
-                <g
-                  key={`peer-${peer.id}`}
-                  transform={`translate(${peer.cursor.x}, ${peer.cursor.y}) scale(${1 / vp.zoom})`}
-                  style={{ pointerEvents: 'none' }}
-                >
-                  <path
-                    d="M 0 0 L 4 14 L 7.5 8.5 L 13.5 7 Z"
-                    fill={peer.color}
-                    stroke="#ffffff"
-                    strokeWidth={1.2}
-                  />
-                  <rect
-                    x={10}
-                    y={10}
-                    width={Math.max(44, peer.name.length * 7 + 12)}
-                    height={20}
-                    rx={6}
-                    fill={peer.color}
-                  />
-                  <text
-                    x={16}
-                    y={23}
-                    fill="#ffffff"
-                    fontSize={11}
-                    fontWeight={600}
-                    fontFamily="Inter, sans-serif"
+              const peerRings =
+                peer.selectedIds && (!peer.canvasId || peer.canvasId === canvas.id)
+                  ? peer.selectedIds.map((sid) => {
+                      const target = cullResult.elementsById.get(sid);
+                      if (!target || target.hidden) return null;
+                      return (
+                        <g key={`pr-${peer.id}-${sid}`} style={{ pointerEvents: 'none' }}>
+                          <rect
+                            x={target.x - 4}
+                            y={target.y - 4}
+                            width={target.width + 8}
+                            height={target.height + 8}
+                            rx={8}
+                            fill="none"
+                            stroke={peer.color}
+                            strokeWidth={2 / vp.zoom}
+                            strokeDasharray={`${5 / vp.zoom} ${3 / vp.zoom}`}
+                          />
+                        </g>
+                      );
+                    })
+                  : null;
+              const cursorEl =
+                peer.cursor && (!peer.canvasId || peer.canvasId === canvas.id) ? (
+                  <g
+                    key={`peer-${peer.id}`}
+                    transform={`translate(${peer.cursor.x}, ${peer.cursor.y}) scale(${1 / vp.zoom})`}
+                    style={{ pointerEvents: 'none' }}
                   >
-                    {peer.name}
-                  </text>
-                </g>
+                    <path
+                      d="M 0 0 L 4 14 L 7.5 8.5 L 13.5 7 Z"
+                      fill={peer.color}
+                      stroke="#ffffff"
+                      strokeWidth={1.2}
+                    />
+                    <rect
+                      x={10}
+                      y={10}
+                      width={Math.max(44, peer.name.length * 7 + 12)}
+                      height={20}
+                      rx={6}
+                      fill={peer.color}
+                    />
+                    <text
+                      x={16}
+                      y={23}
+                      fill="#ffffff"
+                      fontSize={11}
+                      fontWeight={600}
+                      fontFamily="Inter, sans-serif"
+                    >
+                      {peer.name}
+                    </text>
+                  </g>
+                ) : null;
+              if (!peerRings && !cursorEl) return null;
+              return (
+                <React.Fragment key={`peer-grp-${peer.id}`}>
+                  {peerRings}
+                  {cursorEl}
+                </React.Fragment>
               );
             })}
         </g>
@@ -2434,9 +2562,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         />
       )}
 
-      {/* Top Floating Canvas Toolbar */}
+      {/* Top Floating Canvas Toolbar (single-row scrollable on mobile) */}
       {!readOnly && !compact && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 w-max max-w-[calc(100%-24px)] flex flex-wrap justify-center items-center gap-0.5 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-lg)]">
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-20px)] overflow-x-auto flex flex-nowrap sm:flex-wrap justify-start sm:justify-center items-center gap-0.5 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-lg)]">
           {TOOL_ITEMS.map((tool) => {
             const Icon = tool.icon;
             const active = activeTool === tool.id;
@@ -2446,13 +2574,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 type="button"
                 title={`${tool.label} (${tool.hotkey})`}
                 onClick={() => setActiveTool(tool.id)}
-                className={`flex items-center justify-center w-7 h-7 rounded-lg transition-all cursor-pointer shrink-0 ${
+                className={`flex items-center justify-center w-8 h-8 sm:w-7 sm:h-7 rounded-lg transition-all cursor-pointer shrink-0 ${
                   active
                     ? 'bg-[var(--accent)] text-white shadow-sm'
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               </button>
             );
           })}
@@ -2472,57 +2600,76 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         </button>
       )}
 
-      {/* Bottom-left Zoom Bar */}
+      {/* Bottom-left Zoom Bar + Virtualization HUD Pill */}
       {!compact && (
-        <div className="absolute bottom-3.5 left-3.5 z-20 flex items-center gap-1 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-sm)] text-xs">
-          <button
-            type="button"
-            title="Zoom out"
-            onClick={() => {
-              const nextZoom = clamp(vp.zoom / 1.15, 0.25, 4);
-              const nextVp = { ...vp, zoom: nextZoom };
-              if (readOnly) setLocalVp(nextVp);
-              else setViewport(nextVp, canvas.id);
-            }}
-            className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            title="Reset zoom to 100%"
-            onClick={() => {
-              const nextVp = { x: 80, y: 60, zoom: 1 };
-              if (readOnly) setLocalVp(nextVp);
-              else setViewport(nextVp, canvas.id);
-            }}
-            className="px-2 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] font-mono text-[11px] text-[var(--text-primary)] min-w-[46px] cursor-pointer"
-          >
-            {Math.round(vp.zoom * 100)}%
-          </button>
-          <button
-            type="button"
-            title="Zoom in"
-            onClick={() => {
-              const nextZoom = clamp(vp.zoom * 1.15, 0.25, 4);
-              const nextVp = { ...vp, zoom: nextZoom };
-              if (readOnly) setLocalVp(nextVp);
-              else setViewport(nextVp, canvas.id);
-            }}
-            className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-          </button>
-          <div className="w-px h-4 bg-[var(--border)] mx-0.5" />
-          <button
-            type="button"
-            title="Fit to screen"
-            onClick={() => fitToContent(readOnly)}
-            className="flex items-center gap-1 px-2 h-7 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Fit</span>
-          </button>
+        <div className="absolute bottom-3.5 left-3.5 z-20 flex flex-wrap items-center gap-2 max-w-[calc(100%-28px)]">
+          <div className="flex items-center gap-1 px-1.5 py-1 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-sm)] text-xs">
+            <button
+              type="button"
+              title="Zoom out"
+              onClick={() => {
+                const nextZoom = clamp(vp.zoom / 1.15, 0.25, 4);
+                const nextVp = { ...vp, zoom: nextZoom };
+                if (readOnly) setLocalVp(nextVp);
+                else setViewport(nextVp, canvas.id);
+              }}
+              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="Reset zoom to 100%"
+              onClick={() => {
+                const nextVp = { x: 80, y: 60, zoom: 1 };
+                if (readOnly) setLocalVp(nextVp);
+                else setViewport(nextVp, canvas.id);
+              }}
+              className="px-2 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] font-mono text-[11px] text-[var(--text-primary)] min-w-[46px] cursor-pointer"
+            >
+              {Math.round(vp.zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              title="Zoom in"
+              onClick={() => {
+                const nextZoom = clamp(vp.zoom * 1.15, 0.25, 4);
+                const nextVp = { ...vp, zoom: nextZoom };
+                if (readOnly) setLocalVp(nextVp);
+                else setViewport(nextVp, canvas.id);
+              }}
+              className="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            <div className="w-px h-4 bg-[var(--border)] mx-0.5" />
+            <button
+              type="button"
+              title="Fit to screen"
+              onClick={() => fitToContent(readOnly)}
+              className="flex items-center gap-1 px-2 h-7 rounded-lg hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Fit</span>
+            </button>
+          </div>
+          {cullResult.totalCount > 28 && (
+            <div
+              data-testid="virtualization-hud"
+              className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-[var(--bg-surface)]/92 px-2.5 py-1.5 text-[11px] font-mono text-[var(--text-secondary)] shadow-[var(--shadow-sm)] backdrop-blur-md"
+              title="Viewport culling keeps large diagrams fast"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              <span>
+                {cullResult.visibleElements.length} / {cullResult.totalCount} visible
+              </span>
+              {cullResult.isLowDetail && (
+                <span className="rounded bg-amber-500/20 px-1 py-0.2 text-[10px] font-semibold text-amber-300">
+                  LOD
+                </span>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -2545,23 +2692,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               className="block rounded-lg bg-[var(--canvas-bg)] cursor-pointer"
               onPointerDown={handleMinimapPointerDown}
             >
-              {minimapData.visible.map((el) => {
-                const b = getElementBounds(el, minimapData.visible);
-                return (
-                  <rect
-                    key={`mm-${el.id}`}
-                    x={b.x * minimapData.scale + minimapData.ox}
-                    y={b.y * minimapData.scale + minimapData.oy}
-                    width={Math.max(2, b.width * minimapData.scale)}
-                    height={Math.max(2, b.height * minimapData.scale)}
-                    rx={1}
-                    fill={el.type === 'connector' ? 'none' : el.strokeColor}
-                    stroke={el.strokeColor}
-                    strokeWidth={0.8}
-                    opacity={el.type === 'frame' ? 0.3 : 0.75}
-                  />
-                );
-              })}
+              {minimapData.rects.map((r) => (
+                <rect
+                  key={`mm-${r.id}`}
+                  x={r.x * minimapData.scale + minimapData.ox}
+                  y={r.y * minimapData.scale + minimapData.oy}
+                  width={Math.max(2, r.w * minimapData.scale)}
+                  height={Math.max(2, r.h * minimapData.scale)}
+                  rx={1}
+                  fill={r.isConnector ? 'none' : r.stroke}
+                  stroke={r.stroke}
+                  strokeWidth={0.8}
+                  opacity={r.isFrame ? 0.3 : 0.75}
+                />
+              ))}
               <rect
                 x={minimapData.viewRect.x}
                 y={minimapData.viewRect.y}

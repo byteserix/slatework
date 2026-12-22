@@ -13,15 +13,36 @@ import {
 } from '../../utils/geometry';
 
 const roughGen = rough.generator();
+const ROUGH_CACHE_MAX = 600;
+const roughPathCache = new Map<string, PathInfo[]>();
+
+function cacheGetRough(key: string): PathInfo[] | undefined {
+  const hit = roughPathCache.get(key);
+  if (hit) {
+    roughPathCache.delete(key);
+    roughPathCache.set(key, hit);
+  }
+  return hit;
+}
+
+function cacheSetRough(key: string, value: PathInfo[]): void {
+  if (roughPathCache.size >= ROUGH_CACHE_MAX) {
+    const oldest = roughPathCache.keys().next().value;
+    if (oldest) roughPathCache.delete(oldest);
+  }
+  roughPathCache.set(key, value);
+}
 
 export interface ShapeRendererProps {
   element: CanvasElement;
   allElements: CanvasElement[];
+  elementsById?: Map<string, CanvasElement>;
   notes: NoteDocument[];
   theme: 'dark' | 'light';
   isSelected?: boolean;
   isHovered?: boolean;
   isEditingText?: boolean;
+  lowDetail?: boolean;
   readOnly?: boolean;
   onOpenNote?: (noteId: string) => void;
   onDoubleClick?: (e: React.MouseEvent, element: CanvasElement) => void;
@@ -150,11 +171,13 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
   ({
     element,
     allElements,
+    elementsById,
     notes,
     theme,
     isSelected = false,
     isHovered = false,
     isEditingText = false,
+    lowDetail = false,
     readOnly = false,
     onOpenNote,
     onDoubleClick,
@@ -168,7 +191,7 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
     const pillBg = theme === 'dark' ? '#141923' : '#ffffff';
     const textColor = theme === 'dark' ? '#eef2ff' : '#111827';
     const subtextColor = theme === 'dark' ? '#a5b4cf' : '#475569';
-    const isSketch = element.renderStyle === 'sketch';
+    const isSketch = element.renderStyle === 'sketch' && !lowDetail;
     const dashArray = getStrokeDashArray(element.strokeDash, element.strokeWidth);
     const fill =
       element.fillStyle === 'none' || element.fillColor === 'transparent'
@@ -180,7 +203,21 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
     // -------------------------------------------------------------------------
     const connectorData = useMemo(() => {
       if (element.type !== 'connector') return null;
-      const { start, end } = computeConnectorEndpoints(element, allElements);
+      const startTarget =
+        element.startBinding?.elementId && elementsById
+          ? elementsById.get(element.startBinding.elementId)
+          : undefined;
+      const endTarget =
+        element.endBinding?.elementId && elementsById
+          ? elementsById.get(element.endBinding.elementId)
+          : undefined;
+      const lookupList =
+        startTarget && endTarget
+          ? [startTarget, endTarget]
+          : startTarget || endTarget
+            ? allElements
+            : allElements;
+      const { start, end } = computeConnectorEndpoints(element, lookupList);
       const routing = element.routing || 'orthogonal';
       let d = '';
       let midpoint: Point = { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
@@ -251,11 +288,12 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
       element.strokeColor,
       element.strokeWidth,
       isSketch,
+      elementsById,
       allElements,
     ]);
 
     // -------------------------------------------------------------------------
-    // DETERMINISTIC ROUGHJS GEOMETRY (LOCAL SPACE 0..W, 0..H)
+    // DETERMINISTIC ROUGHJS GEOMETRY (LOCAL SPACE 0..W, 0..H) WITH LRU CACHE
     // -------------------------------------------------------------------------
     const roughShapePaths = useMemo(() => {
       if (!isSketch) return null;
@@ -269,6 +307,10 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
 
       const w = Math.max(8, element.width);
       const h = Math.max(8, element.height);
+      const cacheKey = `${element.type}|${Math.round(w)}|${Math.round(h)}|${element.seed || 1}|${element.roughness ?? 1.5}|${element.strokeColor}|${element.strokeWidth}|${fill}|${element.fillStyle}|${element.borderRadius ?? 12}`;
+      const cached = cacheGetRough(cacheKey);
+      if (cached) return cached;
+
       const opts = {
         seed: element.seed || 1,
         roughness: element.roughness ?? 1.5,
@@ -399,6 +441,7 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
         );
       }
 
+      cacheSetRough(cacheKey, paths);
       return paths;
     }, [
       isSketch,
@@ -991,13 +1034,27 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
           </foreignObject>
         )}
 
-        {/* Standard Centered/Aligned Shape Text */}
+        {/* Standard Centered/Aligned Shape Text (fast SVG text when lowDetail) */}
         {element.type !== 'note-card' &&
           element.type !== 'frame' &&
           element.type !== 'uml-class' &&
           element.type !== 'image' &&
           !isEditingText &&
-          (element.text || element.subtext) && (
+          (element.text || element.subtext) &&
+          (lowDetail ? (
+            <text
+              x={w / 2}
+              y={h / 2 + 4}
+              textAnchor="middle"
+              fill={element.type === 'text' ? element.strokeColor : textColor}
+              fontSize={Math.max(10, element.fontSize)}
+              fontWeight={600}
+              fontFamily="Inter, system-ui, sans-serif"
+              style={{ pointerEvents: 'none' }}
+            >
+              {element.text.length > 22 ? `${element.text.slice(0, 21)}…` : element.text}
+            </text>
+          ) : (
             <foreignObject
               x={0}
               y={element.type === 'server' ? 24 : element.type === 'database' ? 18 : 0}
@@ -1042,7 +1099,7 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
                 )}
               </div>
             </foreignObject>
-          )}
+          ))}
 
         {/* Linked Note quick badge on non-note-card shapes */}
         {element.type !== 'note-card' && linkedNote && onOpenNote && (
@@ -1076,6 +1133,33 @@ export const ShapeRenderer: React.FC<ShapeRendererProps> = React.memo(
         )}
       </g>
     );
+  },
+  (prev, next) => {
+    if (
+      prev.element !== next.element ||
+      prev.theme !== next.theme ||
+      prev.isSelected !== next.isSelected ||
+      prev.isHovered !== next.isHovered ||
+      prev.isEditingText !== next.isEditingText ||
+      prev.lowDetail !== next.lowDetail ||
+      prev.readOnly !== next.readOnly
+    ) {
+      return false;
+    }
+    if (prev.element.type === 'connector') {
+      const sId = prev.element.startBinding?.elementId;
+      const eId = prev.element.endBinding?.elementId;
+      if (prev.elementsById && next.elementsById) {
+        if (sId && prev.elementsById.get(sId) !== next.elementsById.get(sId)) return false;
+        if (eId && prev.elementsById.get(eId) !== next.elementsById.get(eId)) return false;
+        return true;
+      }
+      return prev.allElements === next.allElements;
+    }
+    if (prev.element.type === 'note-card' || prev.element.linkedNoteId) {
+      return prev.notes === next.notes;
+    }
+    return true;
   },
 );
 

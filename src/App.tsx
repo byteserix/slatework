@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye, FileText, FolderTree, PenTool, Shapes, X } from 'lucide-react';
 import { useWorkspaceStore } from './store/useWorkspaceStore';
-import { RemotePeer } from './types';
+import { RemotePeer, CollabConnectionStatus } from './types';
 import { TopBar } from './components/shell/TopBar';
 import { CommandPalette } from './components/shell/CommandPalette';
 import { GlobalSearchModal } from './components/shell/GlobalSearchModal';
@@ -16,7 +16,17 @@ import { TemplatesModal } from './components/modals/TemplatesModal';
 import { AiAssistantModal } from './components/modals/AiAssistantModal';
 import { SnapshotsModal } from './components/modals/SnapshotsModal';
 import { CollabModal } from './components/modals/CollabModal';
+import { ExportModal } from './components/modals/ExportModal';
+import { ShortcutsModal } from './components/modals/ShortcutsModal';
 import { CollabSession, decodeShareSnapshot, SharePayload } from './utils/collab';
+import {
+  createSessionId,
+  markSessionActive,
+  markSessionCleanExit,
+  readRecoveryCheckpoint,
+  shouldOfferRecovery,
+  writeRecoveryCheckpoint,
+} from './utils/persistence';
 
 export default function App() {
   const theme = useWorkspaceStore((s) => s.theme);
@@ -29,12 +39,26 @@ export default function App() {
   const leftTab = useWorkspaceStore((s) => s.leftTab);
   const leftSidebarOpen = useWorkspaceStore((s) => s.leftSidebarOpen);
   const rightSidebarOpen = useWorkspaceStore((s) => s.rightSidebarOpen);
+  const selectedIds = useWorkspaceStore((s) => s.selectedIds);
+  const pendingRecovery = useWorkspaceStore((s) => s.pendingRecovery);
+  const exportModalOpen = useWorkspaceStore((s) => s.exportModalOpen);
+  const shortcutsModalOpen = useWorkspaceStore((s) => s.shortcutsModalOpen);
   const toast = useWorkspaceStore((s) => s.toast);
 
   const setLeftTab = useWorkspaceStore((s) => s.setLeftTab);
+  const toggleLeftSidebar = useWorkspaceStore((s) => s.toggleLeftSidebar);
+  const toggleRightSidebar = useWorkspaceStore((s) => s.toggleRightSidebar);
   const setActiveNote = useWorkspaceStore((s) => s.setActiveNote);
   const setActiveCanvas = useWorkspaceStore((s) => s.setActiveCanvas);
   const setActiveView = useWorkspaceStore((s) => s.setActiveView);
+  const setSaveStatus = useWorkspaceStore((s) => s.setSaveStatus);
+  const setPendingRecovery = useWorkspaceStore((s) => s.setPendingRecovery);
+  const restorePendingRecovery = useWorkspaceStore((s) => s.restorePendingRecovery);
+  const dismissPendingRecovery = useWorkspaceStore((s) => s.dismissPendingRecovery);
+  const setExportModalOpen = useWorkspaceStore((s) => s.setExportModalOpen);
+  const setShortcutsModalOpen = useWorkspaceStore((s) => s.setShortcutsModalOpen);
+  const undo = useWorkspaceStore((s) => s.undo);
+  const redo = useWorkspaceStore((s) => s.redo);
   const importWorkspaceState = useWorkspaceStore((s) => s.importWorkspaceState);
   const showToast = useWorkspaceStore((s) => s.showToast);
 
@@ -56,6 +80,12 @@ export default function App() {
   const [peerName, setPeerName] = useState('Designer');
   const [remotePeers, setRemotePeers] = useState<RemotePeer[]>([]);
   const [rtcStatus, setRtcStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  const [collabStatus, setCollabStatus] = useState<CollabConnectionStatus>('disconnected');
+  const [queuedUpdates, setQueuedUpdates] = useState(0);
+  const sessionIdRef = useRef(createSessionId());
+  const saveTimerRef = useRef<number | null>(null);
+  const latestWorkspaceRef = useRef({ folders, notes, canvases, activeCanvasId, activeNoteId });
+  latestWorkspaceRef.current = { folders, notes, canvases, activeCanvasId, activeNoteId };
 
   // Local Disk Folder Sync handle
   const [dirHandle, setDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
@@ -83,22 +113,140 @@ export default function App() {
     return () => window.removeEventListener('hashchange', checkHash);
   }, []);
 
-  // Global Ctrl+K and Ctrl+Shift+F shortcuts
+  // Crash recovery check on mount + clean exit markers
+  useEffect(() => {
+    const unclean = markSessionActive(sessionIdRef.current);
+    const checkpoint = readRecoveryCheckpoint();
+    if (shouldOfferRecovery(unclean, checkpoint, 0)) {
+      setPendingRecovery(checkpoint);
+    }
+    const flushCheckpoint = () => {
+      writeRecoveryCheckpoint(sessionIdRef.current, latestWorkspaceRef.current, false);
+      setSaveStatus('saved', Date.now());
+    };
+    const handlePageHide = () => {
+      flushCheckpoint();
+      markSessionCleanExit();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flushCheckpoint();
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHide);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [setPendingRecovery, setSaveStatus]);
+
+  // Debounced autosave recovery checkpoint whenever workspace content changes
+  useEffect(() => {
+    setSaveStatus('saving');
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      const res = writeRecoveryCheckpoint(
+        sessionIdRef.current,
+        { folders, notes, canvases, activeCanvasId, activeNoteId },
+        false,
+      );
+      setSaveStatus(res.ok ? 'saved' : 'error', res.savedAt);
+    }, 650);
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, [folders, notes, canvases, activeCanvasId, activeNoteId, setSaveStatus]);
+
+  // Global keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      const target = e.target as HTMLElement | null;
+      const isTyping = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.isContentEditable),
+      );
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && e.shiftKey && key === 'f') {
         e.preventDefault();
         setGlobalSearchOpen((prev) => !prev);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      if (mod && !e.shiftKey && key === 'k') {
         e.preventDefault();
         setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+      if (mod && !e.shiftKey && key === 'e') {
+        e.preventDefault();
+        setExportModalOpen(true);
+        return;
+      }
+      if (mod && !e.shiftKey && e.key === '\\') {
+        e.preventDefault();
+        toggleLeftSidebar();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key === '.') {
+        e.preventDefault();
+        toggleRightSidebar();
+        return;
+      }
+      if ((mod && e.key === '/') || (!isTyping && e.key === '?')) {
+        e.preventDefault();
+        setShortcutsModalOpen(!shortcutsModalOpen);
+        return;
+      }
+      if (e.altKey && !mod) {
+        if (e.key === '1') {
+          e.preventDefault();
+          setActiveView('canvas');
+          return;
+        }
+        if (e.key === '2') {
+          e.preventDefault();
+          setActiveView('split');
+          return;
+        }
+        if (e.key === '3') {
+          e.preventDefault();
+          setActiveView('markdown');
+          return;
+        }
+        if (e.key === '4') {
+          e.preventDefault();
+          setActiveView('graph');
+          return;
+        }
+      }
+      if (mod && activeView === 'markdown' && !isTyping) {
+        if (key === 'z' && e.shiftKey) {
+          e.preventDefault();
+          redo('note');
+        } else if (key === 'z') {
+          e.preventDefault();
+          undo('note');
+        } else if (key === 'y') {
+          e.preventDefault();
+          redo('note');
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [
+    activeView,
+    redo,
+    setActiveView,
+    setExportModalOpen,
+    setShortcutsModalOpen,
+    shortcutsModalOpen,
+    toggleLeftSidebar,
+    toggleRightSidebar,
+    undo,
+  ]);
 
   useEffect(() => {
     if (!toast) return;
@@ -126,6 +274,10 @@ export default function App() {
       const session = new CollabSession(roomId, name);
       session.onPeersChange = (peers) => setRemotePeers(peers);
       session.onRtcStatusChange = (st) => setRtcStatus(st);
+      session.onStatusChange = (st, queued) => {
+        setCollabStatus(st);
+        setQueuedUpdates(queued);
+      };
       session.onRemoteState = (payload) => {
         isApplyingRemoteRef.current = true;
         importWorkspaceState(payload);
@@ -142,14 +294,39 @@ export default function App() {
     [notes, canvases, folders, importWorkspaceState, showToast],
   );
 
+  // Broadcast rich presence (active view/canvas/note/selection) to collab room
+  useEffect(() => {
+    collabRef.current?.updatePresence({
+      canvasId: activeCanvasId,
+      noteId: activeNoteId,
+      view: activeView,
+      selectedIds,
+    });
+  }, [activeCanvasId, activeNoteId, activeView, selectedIds]);
+
   const handleLeaveRoom = useCallback(() => {
     collabRef.current?.destroy();
     collabRef.current = null;
     setCollabRoom(null);
     setRemotePeers([]);
     setRtcStatus('disconnected');
+    setCollabStatus('disconnected');
+    setQueuedUpdates(0);
     showToast('Left live room');
   }, [showToast]);
+
+  const handlePeerClick = useCallback(
+    (peer: RemotePeer) => {
+      if (peer.view === 'markdown' && peer.noteId) {
+        setActiveNote(peer.noteId);
+        showToast(`Jumped to ${peer.name}'s note`);
+      } else if (peer.canvasId) {
+        setActiveCanvas(peer.canvasId);
+        showToast(`Jumped to ${peer.name}'s canvas`);
+      }
+    },
+    [setActiveCanvas, setActiveNote, showToast],
+  );
 
   useEffect(() => {
     if (!isDraggingSplit) return;
@@ -252,6 +429,34 @@ export default function App() {
         </div>
       )}
 
+      {pendingRecovery && (
+        <div
+          role="alert"
+          className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/40 text-xs flex flex-wrap items-center justify-between gap-2 shrink-0 z-40"
+        >
+          <span className="text-amber-200">
+            Recover unsaved changes from{' '}
+            <strong>{new Date(pendingRecovery.savedAt).toLocaleTimeString()}</strong>?
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={restorePendingRecovery}
+              className="rounded-md bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 cursor-pointer"
+            >
+              Restore Session
+            </button>
+            <button
+              type="button"
+              onClick={dismissPendingRecovery}
+              className="rounded-md border border-amber-500/40 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/15 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       <TopBar
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onOpenAiAssistant={() => setAiOpen(true)}
@@ -260,19 +465,30 @@ export default function App() {
         onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
         onOpenSnapshots={() => setSnapshotsOpen(true)}
         onStartPresentation={() => setPresenting(true)}
+        onOpenExport={() => setExportModalOpen(true)}
+        onOpenShortcuts={() => setShortcutsModalOpen(true)}
         isLiveCollab={Boolean(collabRoom)}
         isDiskSynced={Boolean(dirHandle)}
+        collabStatus={collabStatus}
+        remotePeers={remotePeers}
+        queuedUpdates={queuedUpdates}
+        onPeerClick={handlePeerClick}
       />
 
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {leftSidebarOpen && (
-          <aside
-            className="w-[248px] shrink-0 flex flex-col border-r min-h-0 overflow-hidden"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border)',
-            }}
-          >
+          <>
+            <div
+              className="fixed inset-0 z-30 bg-black/45 md:hidden"
+              onClick={toggleLeftSidebar}
+            />
+            <aside
+              className="fixed md:static inset-y-0 left-0 z-40 md:z-auto w-[264px] md:w-[248px] shrink-0 flex flex-col border-r min-h-0 overflow-hidden shadow-2xl md:shadow-none"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border)',
+              }}
+            >
             <div
               className="grid grid-cols-2 px-2 pt-1.5 border-b shrink-0"
               style={{ borderColor: 'var(--border-subtle)' }}
@@ -315,6 +531,7 @@ export default function App() {
               )}
             </div>
           </aside>
+          </>
         )}
 
         <main className="flex-1 min-w-0 relative flex min-h-0 overflow-hidden">
@@ -476,15 +693,21 @@ export default function App() {
         </main>
 
         {rightSidebarOpen && activeView !== 'graph' && !isReadOnlyShare && (
-          <aside
-            className="w-[280px] shrink-0 border-l min-h-0 overflow-hidden flex flex-col"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border)',
-            }}
-          >
-            <PropertiesInspector onOpenNote={handleOpenNote} />
-          </aside>
+          <>
+            <div
+              className="fixed inset-0 z-30 bg-black/45 md:hidden"
+              onClick={toggleRightSidebar}
+            />
+            <aside
+              className="fixed md:static inset-y-0 right-0 z-40 md:z-auto w-[280px] shrink-0 border-l min-h-0 overflow-hidden flex flex-col shadow-2xl md:shadow-none"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <PropertiesInspector onOpenNote={handleOpenNote} />
+            </aside>
+          </>
         )}
       </div>
 
@@ -526,6 +749,8 @@ export default function App() {
         peerName={peerName}
         remotePeers={remotePeers}
         rtcStatus={rtcStatus}
+        collabStatus={collabStatus}
+        queuedUpdates={queuedUpdates}
         onJoinRoom={handleJoinRoom}
         onLeaveRoom={handleLeaveRoom}
         onCreateWebRtcOffer={async () => {
@@ -542,6 +767,16 @@ export default function App() {
         }}
         dirHandle={dirHandle}
         onSetDirHandle={setDirHandle}
+      />
+
+      <ExportModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+      />
+
+      <ShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
       />
 
       {presenting && resolvedCanvasObj && (

@@ -3,12 +3,14 @@ import {
   Calendar,
   Code2,
   Columns2,
+  Download,
   ExternalLink,
   FileCode2,
   FileJson,
   FileText,
   History,
   Image,
+  Keyboard,
   LayoutGrid,
   Moon,
   MoreHorizontal,
@@ -27,8 +29,14 @@ import {
   Users,
   Wand2,
 } from 'lucide-react';
-import { useWorkspaceStore } from '../../store/useWorkspaceStore';
-import { WorkspaceView } from '../../types';
+import {
+  selectCanRedo,
+  selectCanUndo,
+  selectRedoLabel,
+  selectUndoLabel,
+  useWorkspaceStore,
+} from '../../store/useWorkspaceStore';
+import { CollabConnectionStatus, RemotePeer, WorkspaceView } from '../../types';
 import {
   exportCanvasToDiagramXml,
   exportCanvasToPng,
@@ -44,8 +52,14 @@ interface TopBarProps {
   onOpenGlobalSearch: () => void;
   onOpenSnapshots: () => void;
   onStartPresentation: () => void;
+  onOpenExport?: () => void;
+  onOpenShortcuts?: () => void;
   isLiveCollab?: boolean;
   isDiskSynced?: boolean;
+  collabStatus?: CollabConnectionStatus;
+  remotePeers?: RemotePeer[];
+  queuedUpdates?: number;
+  onPeerClick?: (peer: RemotePeer) => void;
 }
 
 const VIEW_TABS: Array<{
@@ -88,8 +102,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenGlobalSearch,
   onOpenSnapshots,
   onStartPresentation,
+  onOpenExport,
+  onOpenShortcuts,
   isLiveCollab = false,
   isDiskSynced = false,
+  collabStatus = 'disconnected',
+  remotePeers = [],
+  queuedUpdates = 0,
+  onPeerClick,
 }) => {
   const theme = useWorkspaceStore((s) => s.theme);
   const activeView = useWorkspaceStore((s) => s.activeView);
@@ -97,7 +117,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   const activeNoteId = useWorkspaceStore((s) => s.activeNoteId);
   const canvases = useWorkspaceStore((s) => s.canvases);
   const notes = useWorkspaceStore((s) => s.notes);
-  const history = useWorkspaceStore((s) => s.history);
+  const saveStatus = useWorkspaceStore((s) => s.saveStatus);
+  const canUndo = useWorkspaceStore((s) => selectCanUndo(s));
+  const canRedo = useWorkspaceStore((s) => selectCanRedo(s));
+  const undoLabel = useWorkspaceStore((s) => selectUndoLabel(s));
+  const redoLabel = useWorkspaceStore((s) => selectRedoLabel(s));
   const leftSidebarOpen = useWorkspaceStore((s) => s.leftSidebarOpen);
   const rightSidebarOpen = useWorkspaceStore((s) => s.rightSidebarOpen);
 
@@ -120,9 +144,19 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   const activeCanvas = canvases.find((c) => c.id === activeCanvasId) ?? canvases[0];
   const activeNote = notes.find((n) => n.id === activeNoteId) ?? notes[0];
-  const stack = activeCanvas ? history[activeCanvas.id] : undefined;
-  const canUndo = Boolean(stack && stack.past.length > 0);
-  const canRedo = Boolean(stack && stack.future.length > 0);
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  useEffect(() => {
+    const onUp = () => setIsOnline(true);
+    const onDown = () => setIsOnline(false);
+    window.addEventListener('online', onUp);
+    window.addEventListener('offline', onDown);
+    return () => {
+      window.removeEventListener('online', onUp);
+      window.removeEventListener('offline', onDown);
+    };
+  }, []);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -227,20 +261,20 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header
-      className="h-13 shrink-0 flex items-center justify-between gap-4 px-4 border-b select-none z-30"
+      className="h-13 shrink-0 flex items-center justify-between gap-1 sm:gap-4 px-1.5 sm:px-4 border-b select-none z-30"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border)',
       }}
     >
       {/* Left: Ghost sidebar toggle, minimal Slatework mark, quiet doc title */}
-      <div className="flex items-center gap-2.5 min-w-0">
+      <div className="flex items-center gap-1 sm:gap-2.5 min-w-0 shrink-0">
         <button
           type="button"
           onClick={toggleLeftSidebar}
           title={leftSidebarOpen ? 'Hide sidebar' : 'Show sidebar'}
           aria-label="Toggle left sidebar"
-          className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          className="p-1.5 sm:p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)] shrink-0"
           style={{
             color: leftSidebarOpen ? 'var(--text-primary)' : 'var(--text-muted)',
           }}
@@ -248,7 +282,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           <PanelLeft className="w-4 h-4" />
         </button>
 
-        <div className="flex items-center gap-2 pr-1">
+        <div className="hidden sm:flex items-center gap-2 pr-1">
           <div
             className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 shadow-sm"
             style={{
@@ -280,18 +314,59 @@ export const TopBar: React.FC<TopBarProps> = ({
         <span className="hidden lg:inline text-[var(--border)]">/</span>
 
         <span
-          className="hidden lg:inline text-xs font-medium truncate max-w-[220px]"
+          className="hidden lg:inline text-xs font-medium truncate max-w-[200px]"
           style={{ color: 'var(--text-secondary)' }}
           title={docTitleText}
         >
           {docTitleText}
+        </span>
+
+        {/* Calm Autosave / Offline Status Pill */}
+        <span
+          data-testid="save-status-pill"
+          className="hidden xl:inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium shrink-0"
+          style={{
+            borderColor: !isOnline
+              ? 'rgba(244, 63, 94, 0.4)'
+              : saveStatus === 'saving' || saveStatus === 'dirty'
+                ? 'rgba(245, 158, 11, 0.35)'
+                : 'rgba(16, 185, 129, 0.3)',
+            color: !isOnline
+              ? '#fda4af'
+              : saveStatus === 'saving' || saveStatus === 'dirty'
+                ? '#fcd34d'
+                : '#6ee7b7',
+            backgroundColor: !isOnline
+              ? 'rgba(244, 63, 94, 0.1)'
+              : saveStatus === 'saving' || saveStatus === 'dirty'
+                ? 'rgba(245, 158, 11, 0.08)'
+                : 'rgba(16, 185, 129, 0.08)',
+          }}
+          title={!isOnline ? 'Working offline — changes saved locally' : 'Autosaved locally'}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              !isOnline
+                ? 'bg-rose-400'
+                : saveStatus === 'saving' || saveStatus === 'dirty'
+                  ? 'bg-amber-400'
+                  : 'bg-emerald-400'
+            }`}
+          />
+          {!isOnline
+            ? 'Offline'
+            : saveStatus === 'saving'
+              ? 'Saving…'
+              : saveStatus === 'dirty'
+                ? 'Unsaved'
+                : 'Saved'}
         </span>
       </div>
 
       {/* Center: Spacious 4-way View Switcher */}
       <nav
         aria-label="Workspace views"
-        className="flex items-center p-1 rounded-xl gap-1"
+        className="flex items-center p-0.5 sm:p-1 rounded-xl gap-0.5 sm:gap-1 shrink-0"
         style={{
           backgroundColor: 'var(--bg-elevated)',
         }}
@@ -304,7 +379,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setActiveView(tab.id)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer whitespace-nowrap"
               style={{
                 backgroundColor: isActive ? 'var(--bg-surface)' : 'transparent',
                 color: isActive ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -319,14 +394,14 @@ export const TopBar: React.FC<TopBarProps> = ({
       </nav>
 
       {/* Right: Quiet controls + AI + Collab + unified ... menu */}
-      <div className="flex items-center gap-1">
-        {(activeView === 'canvas' || activeView === 'split') && (
+      <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+        {(activeView === 'canvas' || activeView === 'split' || activeView === 'markdown') && (
           <div className="hidden sm:flex items-center gap-0.5 mr-0.5">
             <button
               type="button"
-              onClick={undo}
+              onClick={() => undo()}
               disabled={!canUndo}
-              title="Undo (Ctrl+Z)"
+              title={undoLabel ? `Undo: ${undoLabel} (Ctrl+Z)` : 'Undo (Ctrl+Z)'}
               aria-label="Undo"
               className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--text-secondary)' }}
@@ -335,9 +410,9 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
             <button
               type="button"
-              onClick={redo}
+              onClick={() => redo()}
               disabled={!canRedo}
-              title="Redo (Ctrl+Y)"
+              title={redoLabel ? `Redo: ${redoLabel} (Ctrl+Shift+Z)` : 'Redo (Ctrl+Shift+Z)'}
               aria-label="Redo"
               className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)] disabled:opacity-30 disabled:cursor-not-allowed"
               style={{ color: 'var(--text-secondary)' }}
@@ -351,7 +426,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onOpenCommandPalette}
           title="Command Palette (Ctrl+K)"
-          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          aria-label="Command Palette"
+          className="flex items-center gap-1.5 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           <Search className="w-3.5 h-3.5" />
@@ -372,23 +448,78 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={onOpenAiAssistant}
           title="AI Assistant"
           aria-label="AI Assistant"
-          className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          className="hidden sm:inline-flex p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--accent-hover)' }}
         >
           <Sparkles className="w-4 h-4" />
         </button>
 
+        {remotePeers.length > 0 && (
+          <div className="hidden md:flex items-center -space-x-1.5 mr-1">
+            {remotePeers.slice(0, 4).map((peer) => (
+              <button
+                key={`hdr-peer-${peer.id}`}
+                type="button"
+                onClick={() => onPeerClick?.(peer)}
+                title={`${peer.name}${peer.status ? ` (${peer.status})` : ''} — click to jump`}
+                className="w-6 h-6 rounded-full border-2 border-[var(--bg-surface)] text-[10px] font-bold text-white flex items-center justify-center shadow-sm cursor-pointer hover:scale-110 transition-transform"
+                style={{ backgroundColor: peer.color }}
+              >
+                {peer.name.slice(0, 1).toUpperCase()}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {onOpenExport && (
+          <button
+            type="button"
+            onClick={onOpenExport}
+            title="Export PDF / SVG / PNG (Ctrl+E)"
+            aria-label="Export document"
+            className="hidden sm:inline-flex p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Download className="w-4 h-4" />
+          </button>
+        )}
+
+        {onOpenShortcuts && (
+          <button
+            type="button"
+            onClick={onOpenShortcuts}
+            title="Keyboard Shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            className="hidden lg:inline-flex p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <Keyboard className="w-4 h-4" />
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onOpenCollab}
-          title="Collaborate, Share & Local Sync"
+          title={
+            isLiveCollab
+              ? `Live room: ${collabStatus}${queuedUpdates > 0 ? ` (${queuedUpdates} queued)` : ''}`
+              : 'Collaborate, Share & Local Sync'
+          }
           aria-label="Collaborate and Sync"
-          className="relative p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          className="relative p-1.5 sm:p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
           style={{ color: isLiveCollab || isDiskSynced ? 'var(--teal)' : 'var(--text-secondary)' }}
         >
           <Users className="w-4 h-4" />
           {(isLiveCollab || isDiskSynced) && (
-            <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--teal)]" />
+            <span
+              className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                collabStatus === 'offline'
+                  ? 'bg-rose-400'
+                  : collabStatus === 'reconnecting' || collabStatus === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-emerald-400'
+              }`}
+            />
           )}
         </button>
 
@@ -397,7 +528,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
           title={theme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
           aria-label="Toggle theme"
-          className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+          className="p-1.5 sm:p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
           style={{ color: 'var(--text-secondary)' }}
         >
           {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
@@ -419,7 +550,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={() => setMenuOpen((v) => !v)}
             title="Tools & Export"
             aria-label="Workspace menu"
-            className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+            className="p-1.5 sm:p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
             style={{
               backgroundColor: menuOpen ? 'var(--bg-hover)' : 'transparent',
               color: 'var(--text-secondary)',
@@ -620,7 +751,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             onClick={toggleRightSidebar}
             title={rightSidebarOpen ? 'Hide inspector' : 'Show inspector'}
             aria-label="Toggle right inspector"
-            className="p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
+            className="p-1.5 sm:p-2 rounded-lg transition-colors cursor-pointer hover:bg-[var(--bg-hover)]"
             style={{
               backgroundColor: rightSidebarOpen ? 'var(--accent-soft)' : 'transparent',
               color: rightSidebarOpen ? 'var(--accent-hover)' : 'var(--text-muted)',
